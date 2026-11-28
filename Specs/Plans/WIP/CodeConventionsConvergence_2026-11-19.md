@@ -7,9 +7,9 @@ Prepared: 2026-11-19.
 Planned-at commit: `0fbe8a7` (`RedSalamanders/RedMonitor` `main`).
 
 - **Origin**: step CV-6-08 of the cross-repository
-  [convergence plan](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17.md)
+  [convergence plan](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#plan-and-owner-decisions)
   and section H of its
-  [divergence register](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17/DivergenceRegister.md).
+  [divergence register](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#divergence-register).
   Each register row names one target for every repository; this plan lists the rows that move RedMonitor.
 - **Owning contracts**: [repository guidance](../../../AGENTS.md), [architecture](../../Core/Core_Architecture.md),
   [validation](../../Testing/Testing_Validation.md) and [changes workflow](../../Core/Core_Changes.md). The shared
@@ -73,5 +73,5 @@ Planned-at commit: `0fbe8a7` (`RedSalamanders/RedMonitor` `main`).
 - **H-01, H-02 and consumer tooling** wait for API 6 (D20). The pin review owns the ABI and failure-host migration,
   restore and provenance, compatible native policy and the native and package replays in the
   [consumption contract](../../Build/Build_Consumption.md).
-- The [cross-repository test ledger](https://github.com/RedSalamanders/RedHome/blob/main/Specs/Plans/WIP/Convergence_2026-11-17/DeferredTests.md)
+- The [cross-repository test ledger](https://github.com/RedSalamanders/RedHome/blob/main/wiki/Working-From-RedHome.md#qualification-and-replays)
   preserves the D21 replay outcomes at their own source revisions.
