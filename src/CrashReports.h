@@ -12,8 +12,9 @@ inline constexpr ULONG kCrashStackReserve = 64 * 1024;
 
 namespace Detail
 {
-inline std::atomic<std::terminate_handler> g_workerTerminateHandler{nullptr};
-}
+using WorkerTerminateHandler = void (*)() noexcept;
+inline std::atomic<WorkerTerminateHandler> g_workerTerminateHandler{nullptr};
+} // namespace Detail
 
 [[nodiscard]] inline HRESULT ReserveCrashStack() noexcept
 {
