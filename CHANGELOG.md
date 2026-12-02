@@ -3,6 +3,7 @@
 Entries are generated from [Changes](Changes/README.md). Existing release notes remain in their original locations.
 
 ## Unreleased
+- Require an executed clean-extraction runtime result for the exact hosted production ZIP. Keep the 17-scenario Regression receipt separate from LiveEtw and ContainedInstallation.
 - Adopt the shared CI engine revision with the common exact-head candidate admission checks.
 - Keep the RedHome convergence links valid across plan archival.
 - Align the vcpkg registry, tool and shared CI engine with the reviewed convergence pins.
