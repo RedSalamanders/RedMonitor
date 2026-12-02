@@ -6,7 +6,7 @@ while severity filters are active), themes, always-on-top and transactional Save
 queued traffic are bounded with incremental oldest-first eviction and the viewer shows dropped events.
 
 Select **File > Open Settings File** to edit RedMonitor's own profile. Saving an edit updates viewer preferences
-while RedMonitor runs. An unreadable edit leaves the current preferences in effect. Saved window placement and
+while RedMonitor runs. RedMonitor creates a missing profile before opening it. An unreadable edit leaves the current preferences in effect. Saved window placement and
 language changes apply on the next launch. On first start, RedMonitor can import viewer preferences from an
 existing legacy profile and keeps the original file. [Settings locations and migration](../Specs/Core/Core_Settings.md)
 
@@ -15,6 +15,9 @@ viewing. Self diagnostics are opt-in with `--etw`. Printing remains unsupported.
 
 After a crash, the next ordinary launch shows the path of the local minidump once. RedMonitor keeps
 the ten most recent new dumps under "RedMonitor/Crashes" in Windows Local AppData.
+
+After repeated graphics failure, the viewer pauses drawing and keeps the log available for export. A resize or
+display change lets it try the renderer again.
 
 Client-only applications include the public producer header and own one registration per module.
 Viewer distribution is optional and separately pinned. RedPrism, RedXe and RedTilde adoption remains

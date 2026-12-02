@@ -41,6 +41,7 @@ static_assert(! RedSalamanderMonitor::kInvalidRectVisualizationEnabled,
 #include "Helpers.h"
 #include "Monitor.Tests.CrashReports.h"
 #include "MonitorDiagnostics.h"
+#include "MonitorEtwDelivery.h"
 #include "MonitorFileExporter.h"
 #include "MonitorFileReader.h"
 #include "TestSupport.Tests.Runner.h"
@@ -638,7 +639,9 @@ struct EtwConsumerShutdownTestContext final
     wil::unique_event release;
     std::atomic<TRACEHANDLE> processHandle{INVALID_PROCESSTRACE_HANDLE};
     std::atomic<TRACEHANDLE> closeHandle{INVALID_PROCESSTRACE_HANDLE};
-    bool releaseOnClose = true;
+    bool releaseOnClose     = true;
+    bool sessionStopped     = false;
+    bool stoppedBeforeClose = false;
 };
 
 [[nodiscard]] bool InitializeEtwConsumerShutdownTestContext(EtwConsumerShutdownTestContext& context)
@@ -670,11 +673,17 @@ void CloseEtwConsumerForTest(void* rawContext, TRACEHANDLE traceHandle) noexcept
         return;
     }
 
+    context->stoppedBeforeClose = context->sessionStopped;
     context->closeHandle.store(traceHandle, std::memory_order_release);
     if (context->releaseOnClose)
     {
         static_cast<void>(SetEvent(context->release.get()));
     }
+}
+
+void StopEtwSessionForTest(void* rawContext) noexcept
+{
+    static_cast<EtwConsumerShutdownTestContext*>(rawContext)->sessionStopped = true;
 }
 
 [[nodiscard]] bool RunEtwConsumerShutdownSelfTest()
@@ -690,14 +699,33 @@ void CloseEtwConsumerForTest(void* rawContext, TRACEHANDLE traceHandle) noexcept
     {
         EtwListener listener;
         wil::unique_handle worker;
-        if (! listener.DebugStartConsumerForTesting(kJoinedHandle, ProcessEtwConsumerForTest, CloseEtwConsumerForTest, joinedContext, 1'000u, worker.put()) ||
+        if (! listener.DebugStartConsumerForTesting(
+                kJoinedHandle, ProcessEtwConsumerForTest, CloseEtwConsumerForTest, joinedContext, 1'000u, worker.put(), StopEtwSessionForTest) ||
             WaitForSingleObject(joinedContext->started.get(), 1'000u) != WAIT_OBJECT_0)
         {
             return false;
         }
         listener.Stop();
-        if (listener.IsRunning() || joinedContext->processHandle.load(std::memory_order_acquire) != kJoinedHandle ||
+        if (listener.IsRunning() || ! joinedContext->stoppedBeforeClose || joinedContext->processHandle.load(std::memory_order_acquire) != kJoinedHandle ||
             joinedContext->closeHandle.load(std::memory_order_acquire) != kJoinedHandle || WaitForSingleObject(worker.get(), 0u) != WAIT_OBJECT_0)
+        {
+            return false;
+        }
+    }
+
+    {
+        const auto failedContext = std::make_shared<EtwConsumerShutdownTestContext>();
+        if (! InitializeEtwConsumerShutdownTestContext(*failedContext))
+        {
+            return false;
+        }
+        EtwListener listener;
+        wil::unique_handle worker;
+        if (listener.DebugStartConsumerForTesting(
+                kJoinedHandle, ProcessEtwConsumerForTest, CloseEtwConsumerForTest, failedContext, 1'000u, worker.put(), StopEtwSessionForTest, true) ||
+            worker || listener.IsRunning() || listener.GetLastErrorCode() != ERROR_NO_SYSTEM_RESOURCES || ! failedContext->stoppedBeforeClose ||
+            failedContext->processHandle.load(std::memory_order_acquire) != INVALID_PROCESSTRACE_HANDLE ||
+            failedContext->closeHandle.load(std::memory_order_acquire) != kJoinedHandle)
         {
             return false;
         }
@@ -730,6 +758,68 @@ void CloseEtwConsumerForTest(void* rawContext, TRACEHANDLE traceHandle) noexcept
     // Thread retirement occurs after the worker publishes running=false.
     return SetEvent(detachedContext->release.get()) && WaitForSingleObject(worker.get(), 1'000u) == WAIT_OBJECT_0 && ! listener.IsRunning() &&
            detachedContext->processHandle.load(std::memory_order_acquire) == kDetachedHandle;
+}
+
+[[nodiscard]] bool RunEtwDeliveryRevocationSelfTest()
+{
+    wil::unique_hwnd window(CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr));
+    if (! window)
+    {
+        return false;
+    }
+
+    auto delivery          = std::make_shared<RedSalamanderMonitor::MonitorEtwDelivery>(window.get());
+    const DWORD monitorPid = GetCurrentProcessId();
+    Debug::InfoParam info{};
+    info.processID = monitorPid ^ 1u;
+    delivery->Deliver(info, L"accepted\r\n", monitorPid);
+    MSG notification{};
+    size_t depth     = 0;
+    const auto batch = delivery->TakeBatch(200, depth);
+    size_t remaining = 0;
+    if (depth != 1 || batch.size() != 1 || batch.front().text != L"accepted" || delivery->FinishBatch(remaining) || remaining != 0 ||
+        ! PeekMessageW(&notification, window.get(), WndMsg::kColorTextViewEtwBatch, WndMsg::kColorTextViewEtwBatch, PM_REMOVE))
+    {
+        return false;
+    }
+
+    struct PausedDelivery
+    {
+        PausedDelivery()                                 = default;
+        PausedDelivery(const PausedDelivery&)            = delete;
+        PausedDelivery& operator=(const PausedDelivery&) = delete;
+        PausedDelivery(PausedDelivery&&)                 = delete;
+        PausedDelivery& operator=(PausedDelivery&&)      = delete;
+
+        wil::unique_event admitted;
+        wil::unique_event resume;
+        DWORD waitResult = WAIT_FAILED;
+    };
+    PausedDelivery pause;
+    pause.admitted.create();
+    pause.resume.create();
+    delivery->DebugBeforeQueue(
+        [](void* context) noexcept
+    {
+        auto& pending = *static_cast<PausedDelivery*>(context);
+        pending.admitted.SetEvent();
+        pending.waitResult = WaitForSingleObject(pending.resume.get(), 2'000u);
+    },
+        &pause);
+
+    std::jthread worker([delivery, info, monitorPid] { delivery->Deliver(info, L"admitted before teardown", monitorPid); });
+    const auto releaseWorker = wil::scope_exit([&] { pause.resume.SetEvent(); });
+    if (WaitForSingleObject(pause.admitted.get(), 1'000u) != WAIT_OBJECT_0)
+    {
+        return false;
+    }
+
+    // Keep the surrogate HWND valid so any attempt to post after retirement is observable.
+    delivery->Revoke();
+    pause.resume.SetEvent();
+    worker.join();
+    return pause.waitResult == WAIT_OBJECT_0 && delivery->Depth() == 0 &&
+           ! PeekMessageW(&notification, window.get(), WndMsg::kColorTextViewEtwBatch, WndMsg::kColorTextViewEtwBatch, PM_REMOVE);
 }
 
 [[nodiscard]] std::string ReadMonitorTestFile(const std::filesystem::path& path)
@@ -868,7 +958,7 @@ void CloseEtwConsumerForTest(void* rawContext, TRACEHANDLE traceHandle) noexcept
     std::stop_source exportCancellation;
     const auto cancelledResult =
         exportObserved(largeSnapshot, exportCancellation.get_token(), [&exportCancellation](uint64_t, size_t) noexcept { exportCancellation.request_stop(); });
-    if (cancelledResult.hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) || ReadMonitorTestFile(target) != "previous-good")
+    if (! cancelledResult.cancelled || cancelledResult.hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) || ReadMonitorTestFile(target) != "previous-good")
     {
         return false;
     }
@@ -880,10 +970,63 @@ void CloseEtwConsumerForTest(void* rawContext, TRACEHANDLE traceHandle) noexcept
         return false;
     }
 
+    for (const HRESULT abort : {E_ABORT, HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED), HRESULT_FROM_WIN32(ERROR_CANCELLED)})
+    {
+        Common::Files::Testing::FailNextLocalFileTransactionPublish(abort);
+        const auto unsolicited = exportObserved(startSnapshot);
+        if (unsolicited.cancelled || unsolicited.hr != abort || ReadMonitorTestFile(target) != "previous-good")
+            return false;
+    }
+    std::stop_source lateStop;
+    RedSalamanderMonitor::Testing::AfterNextExportCommitForTest([](void* context) noexcept { static_cast<std::stop_source*>(context)->request_stop(); },
+                                                                &lateStop);
+    const auto alreadyPublished = exportObserved(startSnapshot, lateStop.get_token());
+    if (! lateStop.stop_requested() || alreadyPublished.cancelled || alreadyPublished.hr != S_OK || ReadMonitorTestFile(target) != expectedStartSnapshot)
+    {
+        return false;
+    }
+
     using RedSalamanderMonitor::kMonitorFileExportConflict;
     using RedSalamanderMonitor::MonitorFileExportTarget;
     using RedSalamanderMonitor::ObserveMonitorFileExportTarget;
     using RedSalamanderMonitor::WriteMonitorTextSnapshot;
+    const auto ordinaryParent = root / L"ordinary-parent";
+    const auto linkedParent   = root / L"linked-parent";
+    const auto linkedFile     = root / L"linked-export.txt";
+    if (! std::filesystem::create_directory(ordinaryParent, ec) || ec)
+        return false;
+    const auto parentFile = ordinaryParent / L"nested.txt";
+    std::ofstream(parentFile, std::ios::binary) << "nested original";
+    if (RedSalamander::TestSupport::CreateFixtureSymbolicLink(
+            root, linkedParent, ordinaryParent, SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, ec))
+    {
+        auto removeParentLink = wil::scope_exit([&] { RemoveDirectoryW(linkedParent.c_str()); });
+        if (! RedSalamander::TestSupport::CreateFixtureSymbolicLink(root, linkedFile, target, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, ec))
+            return false;
+        auto removeFileLink = wil::scope_exit([&] { DeleteFileW(linkedFile.c_str()); });
+        const wil::unique_hfile writer(CreateFileW(
+            target.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        MonitorFileExportTarget throughParent{.path = linkedParent / L"nested.txt"};
+        MonitorFileExportTarget throughLeaf{.path = linkedFile};
+        constexpr HRESULT kRefusedLink = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        if (! writer || ObserveMonitorFileExportTarget(throughParent) != kRefusedLink || ObserveMonitorFileExportTarget(throughLeaf) != kRefusedLink ||
+            WriteMonitorTextSnapshot(throughParent, startSnapshot, {}).hr != kRefusedLink ||
+            WriteMonitorTextSnapshot(throughLeaf, startSnapshot, {}).hr != kRefusedLink || ReadMonitorTestFile(parentFile) != "nested original" ||
+            ReadMonitorTestFile(target) != expectedStartSnapshot)
+            return false;
+        std::puts("PASS: export rejects reparse targets and parents while preserving both owned originals");
+    }
+    else if (ec.category() != std::system_category() || ec.value() != ERROR_PRIVILEGE_NOT_HELD)
+    {
+        return false;
+    }
+    else
+    {
+        std::puts("SKIP: file and directory symlink fixtures require the local Windows privilege");
+    }
+    if (! std::filesystem::remove(parentFile, ec) || ec || ! std::filesystem::remove(ordinaryParent, ec) || ec)
+        return false;
+
     const auto edited = exportObserved(startSnapshot,
                                        {},
                                        [&](uint64_t, size_t)
@@ -1402,7 +1545,7 @@ static int RunMonitorTest()
         return 2;
     }
 
-    if (! RunEtwConsumerShutdownSelfTest())
+    if (! RunEtwConsumerShutdownSelfTest() || ! RunEtwDeliveryRevocationSelfTest())
     {
         std::wcerr << L"ETW consumer shutdown self-test failed\n";
         return 2;
@@ -1494,6 +1637,7 @@ int main(int argc, char** argv)
             {"transaction faults", RunLocalFileTransactionFaultSelfTest},
             {"clipboard storage", RunUnicodeClipboardContractSelfTest},
             {"ETW shutdown", RunEtwConsumerShutdownSelfTest},
+            {"ETW delivery revocation", RunEtwDeliveryRevocationSelfTest},
         };
         for (const auto& [name, run] : scenarios)
         {

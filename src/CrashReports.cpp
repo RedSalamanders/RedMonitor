@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
+#include <utility>
 
 #include <dbghelp.h>
 #include <shlobj.h>
@@ -31,6 +32,10 @@ wil::unique_hmodule g_dbgHelp;
 decltype(&MiniDumpWriteDump) g_writeDump = nullptr;
 wil::unique_handle g_dumpFinished;
 volatile LONG g_ownerThread{};
+#if defined(ENABLE_TESTS)
+thread_local bool (*g_beforeNoticeRead)(void*) noexcept = nullptr;
+thread_local void* g_noticeReadContext                  = nullptr;
+#endif
 
 bool IsReportName(std::wstring_view name) noexcept
 {
@@ -238,12 +243,12 @@ HRESULT Install(const std::filesystem::path& directory)
     if (! g_writeDump)
         return HRESULT_FROM_WIN32(GetLastError());
 
-    ULONG stackBytes = 64 * 1024;
-    if (! SetThreadStackGuarantee(&stackBytes))
-        return HRESULT_FROM_WIN32(GetLastError());
+    if (const HRESULT reserve = ReserveCrashStack(); FAILED(reserve))
+        return reserve;
 
     SetUnhandledExceptionFilter(HandleException);
     std::set_terminate(Terminated);
+    Detail::g_workerTerminateHandler.store(Terminated, std::memory_order_release);
     _set_invalid_parameter_handler(InvalidParameter);
     _set_purecall_handler(PureCall);
     (void)signal(SIGABRT, Aborted);
@@ -301,25 +306,45 @@ std::optional<std::filesystem::path> TakePendingNotice(const std::filesystem::pa
         return std::nullopt;
 
     const auto path = directory / kMarkerName;
-    wil::unique_hfile pending(CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    wil::unique_hfile pending(
+        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (! pending || ! IsOrdinaryFile(pending.get()))
         return std::nullopt;
 
-    // DELETE access with no delete sharing ensures only one startup can claim the marker.
+    // Reopen the guarded identity for reading. A denied or failed read can still
+    // retire this exact marker without touching the dump or a later publication.
+    bool permitRead = true;
+#if defined(ENABLE_TESTS)
+    if (const auto hook = std::exchange(g_beforeNoticeRead, nullptr))
+        permitRead = hook(std::exchange(g_noticeReadContext, nullptr));
+#endif
+    wil::unique_hfile reader(permitRead ? ReOpenFile(pending.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0) : INVALID_HANDLE_VALUE);
     wchar_t leaf[MAX_PATH]{};
     DWORD read{};
-    if (! ReadFile(pending.get(), leaf, sizeof(leaf), &read, nullptr) || ! MarkForRemoval(pending.get()) || read == 0 || read >= sizeof(leaf) ||
-        read % sizeof(wchar_t) != 0)
+    const bool readMarker = reader && ReadFile(reader.get(), leaf, sizeof(leaf), &read, nullptr);
+    reader.reset();
+    if (! MarkForRemoval(pending.get()) || ! readMarker || read == 0 || read >= sizeof(leaf) || read % sizeof(wchar_t) != 0)
         return std::nullopt;
 
     const std::wstring_view name(leaf, read / sizeof(wchar_t));
     if (! IsReportName(name))
         return std::nullopt;
-    auto dump         = directory / name;
-    const DWORD attrs = GetFileAttributesW(dump.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & kExcludedAttributes) != 0)
+    auto dump = directory / name;
+    wil::unique_hfile report(
+        CreateFileW(dump.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    ULONG signature{};
+    if (! report || ! IsOrdinaryFile(report.get()) || ! ReadFile(report.get(), &signature, sizeof(signature), &read, nullptr) || read != sizeof(signature) ||
+        signature != MINIDUMP_SIGNATURE)
         return std::nullopt;
 
     return dump;
 }
+
+#if defined(ENABLE_TESTS)
+void BeforeNextNoticeReadForTest(bool (*callback)(void*) noexcept, void* context) noexcept
+{
+    g_beforeNoticeRead  = callback;
+    g_noticeReadContext = context;
+}
+#endif
 } // namespace RedSalamanderMonitor::CrashReports

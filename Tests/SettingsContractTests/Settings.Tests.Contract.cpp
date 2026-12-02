@@ -12,6 +12,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace
 {
@@ -45,43 +46,56 @@ namespace
     }
 
     const wil::unique_hwnd receiver(CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr));
-    const auto directory = fixture / L"Settings";
+    const auto directory = fixture / L"Monitor" / L"Settings";
+    const auto file      = directory / L"fixture.settings.json";
+    wil::unique_event examined;
+    examined.create();
     SettingsWatcher watcher;
-    if (! receiver || FAILED(watcher.Start(receiver.get(), directory)) || ! TakeSettingsChange(receiver.get(), 5000))
+    watcher.DebugSetExaminedEvent(examined.get());
+    if (! receiver || FAILED(watcher.Start(receiver.get(), file)) || ! TakeSettingsChange(receiver.get(), 5000) ||
+        WaitForSingleObject(examined.get(), 5'000u) != WAIT_OBJECT_0)
     {
         std::fputs("Settings watcher did not post its startup notification.\n", stderr);
         return false;
     }
     watcher.Acknowledge();
-    if (! std::filesystem::create_directory(directory, error) || error || ! TakeSettingsChange(receiver.get(), 5000))
+    if (! std::filesystem::create_directories(directory, error) || error)
     {
         std::fputs("Settings watcher missed the creation of its settings directory.\n", stderr);
         return false;
     }
-    watcher.Acknowledge();
-
-    const auto file  = directory / L"fixture.settings.json";
-    const auto write = [&file]()
+    const auto write = [](const std::filesystem::path& path, std::string_view text)
     {
-        std::ofstream stream(file, std::ios::binary | std::ios::trunc);
-        stream << "{}";
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        stream << text;
         stream.close();
         return stream.good();
     };
-    if (! write() || ! TakeSettingsChange(receiver.get(), 5000))
+    if (! write(file, "{}") || ! TakeSettingsChange(receiver.get(), 5000))
     {
         std::fputs("Settings watcher missed a file created in its settings directory.\n", stderr);
         return false;
     }
+    watcher.Acknowledge();
+    examined.ResetEvent();
+    if (! write(directory / L"unrelated.txt", "no profile change") || WaitForSingleObject(examined.get(), 5'000u) != WAIT_OBJECT_0 ||
+        TakeSettingsChange(receiver.get(), 0) || FAILED(watcher.Status()))
+    {
+        std::fputs("An unrelated directory notification must not wake the settings UI.\n", stderr);
+        return false;
+    }
+    if (! write(file, "{\"viewer\":true}") || ! TakeSettingsChange(receiver.get(), 5000))
+        return false;
+    watcher.Acknowledge();
     watcher.Stop();
     (void)TakeSettingsChange(receiver.get(), 0);
-    if (! write() || TakeSettingsChange(receiver.get(), 150))
+    if (! write(file, "{}") || TakeSettingsChange(receiver.get(), 0))
     {
         std::fputs("Settings watcher did not stop before its receiver was destroyed.\n", stderr);
         return false;
     }
 
-    std::puts("PASS: settings watcher follows directory creation, posts file changes, and stops before window teardown");
+    std::puts("PASS: settings watcher follows missing ancestors, filters an observed unrelated wake, reports profile changes and joins on stop");
     return true;
 }
 
@@ -173,8 +187,12 @@ namespace
         return false;
     }
     Settings current;
-    if (LoadSettings(appId, current) != S_OK || ! current.monitor || ! current.monitor->menu.showIds || SaveSettings(appId, current) != S_OK ||
-        read(profile).find("futureViewer") == std::string::npos)
+    if (LoadSettings(appId, current) != S_OK || ! current.monitor || ! current.monitor->menu.showIds)
+        return false;
+    // Foreign typed fields are outside the monitor schema even if a private caller populated them.
+    current.windows.emplace(std::wstring(1, static_cast<wchar_t>(0xD800)), WindowPlacement{});
+    current.plugins.currentFileSystemPluginId.assign(1, static_cast<wchar_t>(0xD800));
+    if (SaveSettings(appId, current) != S_OK || read(profile).find("futureViewer") == std::string::npos)
     {
         std::fputs("Canonical settings must win and round-trip their unknown root members.\n", stderr);
         return false;
@@ -197,6 +215,15 @@ namespace
         return false;
     }
     restoreLegacyAttributes.release();
+    const auto fallbackLegacy = legacyDirectory / L"RedSalamanderMonitor.settings.json";
+    const std::filesystem::path extendedFallback(Common::Paths::ToExtendedWin32Path(fallbackLegacy.native()));
+    if (! std::filesystem::remove(extendedProfile, error) || ! writeFile(legacy, "{ bad first") || ! writeFile(fallbackLegacy, legacyBytes) ||
+        LoadSettings(appId, imported) != S_OK || ! imported.monitor || imported.monitor->menu.showIds || read(legacy) != "{ bad first" ||
+        read(fallbackLegacy) != legacyBytes || ! std::filesystem::remove(extendedFallback, error))
+    {
+        std::fputs("An unusable first profile must not prevent a later compatible import.\n", stderr);
+        return false;
+    }
     if (! std::filesystem::remove(extendedProfile, error) || ! writeFile(legacy, "{ bad legacy") || LoadSettings(appId, imported) != S_FALSE ||
         TryLoadSettingsNoRecovery(appId, current) != S_OK || read(legacy) != "{ bad legacy")
     {
@@ -217,6 +244,67 @@ namespace
     {
         std::fputs("A first run without any profile must create readable viewer defaults.\n", stderr);
         return false;
+    }
+
+    if (! std::filesystem::remove(extendedProfile, error))
+        return false;
+    auto lockPath = extendedProfile;
+    lockPath += L".lock";
+    wil::unique_hfile writer(
+        CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    OVERLAPPED range{};
+    using DirectoryWatch     = wil::unique_any<HANDLE, decltype(&FindCloseChangeNotification), FindCloseChangeNotification>;
+    const HANDLE watchHandle = FindFirstChangeNotificationW(extendedDirectory.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+    DirectoryWatch staged(watchHandle == INVALID_HANDLE_VALUE ? nullptr : watchHandle);
+    if (! writer || ! staged || ! LockFileEx(writer.get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &range))
+        return false;
+
+    Settings firstStart;
+    HRESULT firstResult = E_FAIL;
+    std::jthread start([&] { firstResult = LoadSettings(appId, firstStart); });
+    auto releaseWriter = wil::scope_exit([&] { writer.reset(); });
+    if (WaitForSingleObject(staged.get(), 5'000u) != WAIT_OBJECT_0 || std::filesystem::exists(extendedProfile) || ! write(winner))
+        return false;
+    writer.reset();
+    start.join();
+    if (firstResult != S_OK || ! firstStart.persistence.expectedFileStamp || ! firstStart.monitor || ! firstStart.monitor->menu.showIds ||
+        read(profile) != winner)
+    {
+        std::fputs("A first start waiting for commit admission must reload the canonical winner.\n", stderr);
+        return false;
+    }
+
+    bool created = true;
+    std::filesystem::path editorPath;
+    Settings editorSnapshot;
+    if (MaterializeMonitorSettingsFile(editorSnapshot, editorPath, created) != S_OK || created || editorPath != profile || read(profile) != winner ||
+        ! std::filesystem::remove(extendedProfile, error) || MaterializeMonitorSettingsFile(editorSnapshot, editorPath, created) != S_OK || ! created ||
+        ! editorSnapshot.persistence.expectedFileStamp || TryLoadSettingsNoRecovery(appId, current) != S_OK)
+    {
+        std::fputs("Opening settings must preserve an existing profile and materialize an absent one.\n", stderr);
+        return false;
+    }
+
+    const auto protectedProfile = ownedDirectory / L"protected-settings.json";
+    if (! writeFile(protectedProfile, winner) || ! std::filesystem::remove(extendedProfile, error))
+        return false;
+    if (RedSalamander::TestSupport::CreateFixtureSymbolicLink(scratch, profile, protectedProfile, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, error))
+    {
+        auto removeLink                = wil::scope_exit([&] { DeleteFileW(extendedProfile.c_str()); });
+        constexpr HRESULT kRefusedLink = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        if (MaterializeMonitorSettingsFile(editorSnapshot, editorPath, created) != kRefusedLink || created ||
+            TryLoadSettingsNoRecovery(appId, current) != kRefusedLink || SaveSettings(appId, editorSnapshot) != kRefusedLink ||
+            read(protectedProfile) != winner)
+            return false;
+        std::puts("PASS: settings refuses a reparse target and preserves its original bytes");
+    }
+    else if (error.category() != std::system_category() || error.value() != ERROR_PRIVILEGE_NOT_HELD)
+    {
+        return false;
+    }
+    else
+    {
+        std::puts("SKIP: settings symlink fixture requires the local Windows privilege");
     }
 
     constexpr std::string_view malformed{"{ incomplete"};

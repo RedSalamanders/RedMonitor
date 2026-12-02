@@ -13,7 +13,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
-#include <deque>
+#include <memory>
 
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -53,6 +53,7 @@
 
 #include "Document.h"
 #include "Helpers.h"
+#include "MonitorEtwDelivery.h"
 #include <DxUi/FrameRuntime.h>
 
 #pragma warning(push)
@@ -129,7 +130,11 @@ public:
     void EndBatchAppend();
     void AppendText(const std::wstring& more);
 
-    // ETW event batching - thread-safe queue for worker thread
+    [[nodiscard]] std::shared_ptr<RedSalamanderMonitor::MonitorEtwDelivery> GetEtwDelivery() const noexcept
+    {
+        return _etwDelivery;
+    }
+    void RevokeEtwDelivery() noexcept;
     void QueueEtwEvent(const Debug::InfoParam& info, std::wstring message);
     struct RetentionLimits
     {
@@ -141,11 +146,11 @@ public:
     void SetRetentionLimits(const RetentionLimits& limits) noexcept;
     [[nodiscard]] uint64_t GetDroppedEventCount() const noexcept
     {
-        return _queueDroppedEvents.load(std::memory_order_relaxed) + _retainedDroppedEvents.load(std::memory_order_relaxed);
+        return (_etwDelivery ? _etwDelivery->Dropped() : 0u) + _retainedDroppedEvents.load(std::memory_order_relaxed);
     }
     [[nodiscard]] uint64_t GetQueueHighWaterMark() const noexcept
     {
-        return _queueHighWaterMark.load(std::memory_order_relaxed);
+        return _etwDelivery ? _etwDelivery->HighWater() : 0u;
     }
     [[nodiscard]] uint64_t GetRetainedTextBytes() const
     {
@@ -175,8 +180,7 @@ public:
     }
     [[nodiscard]] size_t DebugGetQueuedEventCount()
     {
-        auto lock = _etwQueueCS.lock();
-        return _etwEventQueue.size();
+        return _etwDelivery ? _etwDelivery->Depth() : 0u;
     }
     void DebugAppendRetainedLine(const Debug::InfoParam& info, std::wstring text);
     [[nodiscard]] std::vector<UINT32> DebugGetMatchStarts() const;
@@ -196,6 +200,37 @@ public:
     [[nodiscard]] bool DebugUsesWarp() const noexcept
     {
         return _d3dDevice && _debugUsesWarp;
+    }
+    enum class DebugRenderFault
+    {
+        Format,
+        Backbuffer,
+        Brush,
+        EndDraw,
+        Present,
+    };
+    void DebugInjectRenderFault(DebugRenderFault fault, HRESULT error, unsigned count) noexcept;
+    static void DebugForceLayoutAllocationFailure();
+    void DebugResetRenderDevice()
+    {
+        DiscardDeviceResources();
+        ResetPresentationState();
+    }
+    [[nodiscard]] bool DebugRendererIsEmpty() const noexcept
+    {
+        return ! _d3dDevice && ! _d3dContext && ! _swapChain && ! _d2dDevice && ! _d2dCtx && ! _d2dTargetBitmap;
+    }
+    [[nodiscard]] std::tuple<unsigned, unsigned, unsigned> DebugFrameCounts() const noexcept
+    {
+        return {_debugPaints, _debugFrameAttempts, _debugPresents};
+    }
+    [[nodiscard]] bool DebugRenderSuspended() const noexcept
+    {
+        return RenderSuspended();
+    }
+    [[nodiscard]] float DebugFontSize() const noexcept
+    {
+        return _fontSize;
     }
 #endif
 
@@ -265,12 +300,20 @@ private:
 
     // D2D/DWrite + D3D/DXGI
     void CreateDpiAwareDefaults();
-    void CreateDeviceIndependentResources();
-    void CreateDeviceResources();
-    void CreateSwapChainResources(UINT w, UINT h);
-    bool RecreateSwapChain(UINT w, UINT h);
+    [[nodiscard]] HRESULT CreateDeviceIndependentResources();
+    [[nodiscard]] HRESULT CreateDeviceResources();
+    [[nodiscard]] HRESULT CreateSwapChainResources();
     void DiscardDeviceResources();
-    void EnsureBackbufferMatchesClient();
+    [[nodiscard]] HRESULT EnsureBackbufferMatchesClient();
+    void HandleFrameFailure(HRESULT error);
+    void ResumeRendering() noexcept;
+    [[nodiscard]] bool RenderSuspended() const noexcept
+    {
+        return _consecutiveFrameFailures >= 2u;
+    }
+#if defined(ENABLE_TESTS)
+    [[nodiscard]] HRESULT DebugRenderResult(DebugRenderFault fault, HRESULT actual) noexcept;
+#endif
     void RebuildSliceBitmap();
     void InvalidateSliceBitmap();
     void EnsureLayoutAsync();
@@ -285,6 +328,7 @@ private:
     void ApplyColoringToTailLayout();
     bool ShouldUseAutoScrollMode() const;
     void StartLayoutWorker(float layoutWidth, UINT32 seq);
+    [[nodiscard]] static std::unique_ptr<LayoutPacket> AllocateLayoutPacket();
 
     // Hit-testing & drawing
     UINT32 PosFromPoint(float x, float y);
@@ -336,8 +380,6 @@ private:
 
     // Window handle (UI-thread only)
     HWND _hWnd = nullptr;
-    // Thread-safe copy for cross-thread access (ETW worker thread reads this in QueueEtwEvent)
-    std::atomic<HWND> _hWndAtomic{nullptr};
 
     // DPI
     float _dpi        = 96.0f;
@@ -361,9 +403,17 @@ private:
     wil::com_ptr_nothrow<ID2D1Device> _d2dDevice;
     wil::com_ptr_nothrow<ID2D1DeviceContext> _d2dCtx;
     wil::com_ptr_nothrow<ID2D1Bitmap1> _d2dTargetBitmap; // backbuffer as D2D target
+    HRESULT _brushFailure              = S_OK;
+    unsigned _consecutiveFrameFailures = 0;
 #if defined(ENABLE_TESTS)
-    HRESULT _debugLastDeviceCreateHr = S_OK;
-    bool _debugUsesWarp              = false;
+    HRESULT _debugLastDeviceCreateHr   = S_OK;
+    bool _debugUsesWarp                = false;
+    DebugRenderFault _debugRenderFault = DebugRenderFault::Format;
+    HRESULT _debugRenderError          = S_OK;
+    unsigned _debugRenderFaultCount    = 0;
+    unsigned _debugPaints              = 0;
+    unsigned _debugFrameAttempts       = 0;
+    unsigned _debugPresents            = 0;
 #endif
     // Offscreen slice cache bitmap
     wil::com_ptr_nothrow<ID2D1Bitmap1> _sliceBitmap;
@@ -470,6 +520,7 @@ private:
 
     // Async
     std::atomic<UINT32> _layoutSeq{0};
+    std::optional<UINT32> _failedLayoutSeq;
     std::atomic<UINT32> _widthSeq{0};
     bool _layoutTimerArmed                    = false;
     static constexpr UINT_PTR kLayoutTimerId  = 1;
@@ -555,6 +606,7 @@ private:
     // structure for WndMsg::kColorTextViewLayoutReady
     struct LayoutPacket
     {
+        HRESULT result = S_OK;
         UINT32 seq{};
         UINT32 sliceStartPos{};
         UINT32 sliceEndPos{};
@@ -572,25 +624,13 @@ private:
         std::vector<float> widths;
     };
 
-    // ETW event queue entry - accumulated from worker thread, batch-processed on UI thread
-    struct EtwEventEntry
-    {
-        Debug::InfoParam info{};
-        std::wstring message;
-    };
-
-    // ETW event queue with wil::critical_section for efficient bounded draining (prevents message loop flooding)
-    std::deque<EtwEventEntry> _etwEventQueue;
-    wil::critical_section _etwQueueCS;
-    bool _etwBatchPostPending     = false;
-    ULONGLONG _lastBatchPaintTick = 0;
-    std::atomic<size_t> _maxQueuedEvents{4'096u};
+    std::shared_ptr<RedSalamanderMonitor::MonitorEtwDelivery> _etwDelivery;
+    ULONGLONG _lastBatchPaintTick  = 0;
+    size_t _maxQueuedEvents        = 4'096u;
     size_t _maxRetainedLines       = 100'000u;
     uint64_t _maxRetainedTextBytes = 64u * 1024u * 1024u;
     size_t _maxSearchMatches       = 100'000u;
-    std::atomic<uint64_t> _queueDroppedEvents{0u};
     std::atomic<uint64_t> _retainedDroppedEvents{0u};
-    std::atomic<uint64_t> _queueHighWaterMark{0u};
 
     // Find bar UI
     wil::unique_hwnd _hFindPanel;

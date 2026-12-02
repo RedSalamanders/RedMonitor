@@ -18,4 +18,6 @@ owner, and a `git show` recovery command.
   request per register row (device loss, COM pointers, window ownership, adapter selection, failure-report switch,
   replace sequence, resource-string gate, settings contract name).
 
+- **ACTIVE**: [Ecosystem audit remediation](EcosystemAuditRemediation_2026-12-01.md) — Repair ColorTextView failure handling and the production ETW callback boundary. Preserve the proven classic replacement guard and qualify settings, diagnostics and packaging changes.
+
 Completed plans are listed in the [Done index](../Done/README.md).

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace RedSalamanderMonitor
 {
@@ -16,6 +17,10 @@ namespace
 constexpr HRESULT kCancelled       = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 constexpr HRESULT kEncodingError   = HRESULT_FROM_WIN32(ERROR_NO_UNICODE_TRANSLATION);
 constexpr size_t kOutputChunkBytes = 64u * 1024u;
+#if defined(ENABLE_TESTS)
+thread_local Testing::AfterExportCommit g_afterExportCommit = nullptr;
+thread_local void* g_exportCommitContext                    = nullptr;
+#endif
 
 [[nodiscard]] HRESULT ReadExportVersion(HANDLE file, MonitorFileExportVersion& version) noexcept
 {
@@ -67,11 +72,6 @@ constexpr size_t kOutputChunkBytes = 64u * 1024u;
     return hr;
 }
 
-[[nodiscard]] MonitorFileExportResult Failed(HRESULT hr, uint64_t bytesWritten, size_t completedLines) noexcept
-{
-    return MonitorFileExportResult{.hr = hr, .bytesWritten = bytesWritten, .lineCount = completedLines};
-}
-
 void AppendUtf8Scalar(std::string& output, uint32_t scalar)
 {
     if (scalar <= 0x7Fu)
@@ -101,17 +101,39 @@ void AppendUtf8Scalar(std::string& output, uint32_t scalar)
 
 HRESULT ObserveMonitorFileExportTarget(MonitorFileExportTarget& target) noexcept
 {
-    return ReadExportVersionAtPath(target.path, target.acceptedVersion);
+    target.acceptedVersion.reset();
+    std::error_code error;
+    const auto path = std::filesystem::absolute(target.path, error).lexically_normal();
+    if (error || target.path.empty())
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+
+    std::vector<wil::unique_hfile> parents;
+    const HRESULT guarded = Common::Files::GuardTransactionParent(path, false, parents);
+    return FAILED(guarded) ? guarded : ReadExportVersionAtPath(path, target.acceptedVersion);
 }
+
+#if defined(ENABLE_TESTS)
+void Testing::AfterNextExportCommitForTest(AfterExportCommit callback, void* context) noexcept
+{
+    g_afterExportCommit   = callback;
+    g_exportCommitContext = context;
+}
+#endif
 
 MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& target,
                                                  const MonitorTextSnapshot& snapshot,
                                                  std::stop_token stopToken,
                                                  const MonitorFileExportProgress& progress)
 {
+    const auto failedBeforePublish = [stopToken](HRESULT error, uint64_t bytesWritten, size_t completedLines) noexcept
+    {
+        const bool abort     = error == kCancelled || error == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED) || error == E_ABORT;
+        const bool cancelled = abort && stopToken.stop_requested();
+        return MonitorFileExportResult{.hr = cancelled ? kCancelled : error, .bytesWritten = bytesWritten, .lineCount = completedLines, .cancelled = cancelled};
+    };
     if (stopToken.stop_requested())
     {
-        return Failed(kCancelled, 0u, 0u);
+        return failedBeforePublish(kCancelled, 0u, 0u);
     }
 
     Common::Files::LocalFileTransaction transaction;
@@ -121,9 +143,9 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
     {
         if (createHr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS))
         {
-            return Failed(kMonitorFileExportConflict, 0u, 0u);
+            return failedBeforePublish(kMonitorFileExportConflict, 0u, 0u);
         }
-        return Failed(createHr, 0u, 0u);
+        return failedBeforePublish(createHr, 0u, 0u);
     }
 
     uint64_t bytesWritten = 0u;
@@ -146,7 +168,7 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
     HRESULT hr = write(bom);
     if (FAILED(hr))
     {
-        return Failed(hr, bytesWritten, completedLines);
+        return failedBeforePublish(hr, bytesWritten, completedLines);
     }
 
     std::string output;
@@ -162,7 +184,7 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
                 unitsSinceCancellationPoll = 0u;
                 if (stopToken.stop_requested())
                 {
-                    return Failed(kCancelled, bytesWritten, completedLines);
+                    return failedBeforePublish(kCancelled, bytesWritten, completedLines);
                 }
             }
 
@@ -172,19 +194,19 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
             {
                 if (index + 1u >= line.size())
                 {
-                    return Failed(kEncodingError, bytesWritten, completedLines);
+                    return failedBeforePublish(kEncodingError, bytesWritten, completedLines);
                 }
                 const uint16_t low = static_cast<uint16_t>(line[index + 1u]);
                 if (low < 0xDC00u || low > 0xDFFFu)
                 {
-                    return Failed(kEncodingError, bytesWritten, completedLines);
+                    return failedBeforePublish(kEncodingError, bytesWritten, completedLines);
                 }
                 scalar = 0x10000u + ((static_cast<uint32_t>(codeUnit) - 0xD800u) << 10u) + (static_cast<uint32_t>(low) - 0xDC00u);
                 ++index;
             }
             else if (codeUnit >= 0xDC00u && codeUnit <= 0xDFFFu)
             {
-                return Failed(kEncodingError, bytesWritten, completedLines);
+                return failedBeforePublish(kEncodingError, bytesWritten, completedLines);
             }
 
             AppendUtf8Scalar(output, scalar);
@@ -193,7 +215,7 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
                 hr = write(output);
                 if (FAILED(hr))
                 {
-                    return Failed(hr, bytesWritten, completedLines);
+                    return failedBeforePublish(hr, bytesWritten, completedLines);
                 }
                 output.clear();
             }
@@ -206,7 +228,7 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
             hr = write(output);
             if (FAILED(hr))
             {
-                return Failed(hr, bytesWritten, completedLines);
+                return failedBeforePublish(hr, bytesWritten, completedLines);
             }
             output.clear();
         }
@@ -217,12 +239,12 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
         hr = write(output);
         if (FAILED(hr))
         {
-            return Failed(hr, bytesWritten, completedLines);
+            return failedBeforePublish(hr, bytesWritten, completedLines);
         }
     }
     if (stopToken.stop_requested())
     {
-        return Failed(kCancelled, bytesWritten, completedLines);
+        return failedBeforePublish(kCancelled, bytesWritten, completedLines);
     }
 
     wil::unique_hfile guard;
@@ -239,7 +261,7 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
         MonitorFileExportVersion guarded{};
         if (! guard || FAILED(ReadExportVersion(guard.get(), guarded)) || guarded != *target.acceptedVersion)
         {
-            return Failed(kMonitorFileExportConflict, bytesWritten, completedLines);
+            return failedBeforePublish(kMonitorFileExportConflict, bytesWritten, completedLines);
         }
     }
     struct PublishState
@@ -270,6 +292,16 @@ MonitorFileExportResult WriteMonitorTextSnapshot(const MonitorFileExportTarget& 
     {
         hr = kMonitorFileExportConflict;
     }
+    if (FAILED(hr))
+    {
+        return failedBeforePublish(hr, bytesWritten, completedLines);
+    }
+#if defined(ENABLE_TESTS)
+    if (const auto afterCommit = std::exchange(g_afterExportCommit, nullptr))
+    {
+        afterCommit(std::exchange(g_exportCommitContext, nullptr));
+    }
+#endif
     return MonitorFileExportResult{.hr = hr, .bytesWritten = bytesWritten, .lineCount = completedLines};
 }
 } // namespace RedSalamanderMonitor

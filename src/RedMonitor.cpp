@@ -87,8 +87,7 @@
 
 // Global Variables:
 // All globals below are accessed exclusively from the UI thread (message loop).
-// The only cross-thread interaction is EtwListener's worker thread calling
-// g_colorView.QueueEtwEvent(), which is thread-safe via atomic HWND + critical section.
+// The ETW worker owns a delivery endpoint and never references a viewer global.
 HINSTANCE g_hInstance = NULL;  // current instance
 ColorTextView g_colorView;     // ColorTextView instance for the right panel
 wil::unique_hwnd g_hColorView; // ColorTextView window handle
@@ -143,6 +142,7 @@ constexpr UINT kMsgMonitorFileOpenProgress                = WM_APP + 0x61D;
 constexpr UINT kMsgMonitorFileOpenCompleted               = WM_APP + 0x61E;
 constexpr UINT kMsgMonitorFileSaveProgress                = WM_APP + 0x61F;
 constexpr UINT kMsgMonitorFileSaveCompleted               = WM_APP + 0x620;
+constexpr UINT kMsgMonitorSettingsFileReady               = WM_APP + 0x62A;
 
 #if defined(_DEBUG)
 constexpr std::wstring_view kMonitorBuildFlavor = L"Debug";
@@ -2323,7 +2323,7 @@ void UpdateThemeMenuChecks() noexcept
     CheckMenuRadioItem(g_viewThemeMenu, IDM_VIEW_THEME_SYSTEM, IDM_VIEW_THEME_RAINBOW, checkedId, MF_BYCOMMAND);
 }
 
-void SaveMonitorSettings(HWND hWnd, bool retainAuthoredPlacement) noexcept
+void CaptureMonitorSettings(HWND hWnd, bool retainAuthoredPlacement) noexcept
 {
     if (hWnd && ! retainAuthoredPlacement)
     {
@@ -2360,7 +2360,10 @@ void SaveMonitorSettings(HWND hWnd, bool retainAuthoredPlacement) noexcept
 
     g_settings.monitor->filter.mask   = g_filterMask & kMonitorFilterAllMask;
     g_settings.monitor->filter.preset = PresetFromLegacy(g_lastFilterPreset);
+}
 
+void PersistMonitorSettings() noexcept
+{
     const HRESULT saveHr = Common::Settings::SaveSettings(Common::Settings::kMonitorSettingsAppId, g_settings);
     if (FAILED(saveHr))
     {
@@ -2708,6 +2711,7 @@ void CloseMonitorFileOpenWorker() noexcept
 #endif
         g_monitorFileOpenThread = std::jthread([owner, path = std::move(path), limits, generation](std::stop_token stopToken)
         {
+            RedSalamanderMonitor::CrashReports::PrepareOwnedWorker();
             const auto started       = std::chrono::steady_clock::now();
             uint64_t lastPostedBytes = 0u;
             RedSalamanderMonitor::MonitorFileReadResult result =
@@ -2753,16 +2757,9 @@ void CloseMonitorFileOpenWorker() noexcept
     }
 }
 
-void DoOpenSettingsFile(HWND owner)
+void OpenMonitorSettingsEditor(HWND owner, const std::filesystem::path& path, HRESULT result)
 {
-    if (g_monitorChromeSelfTest.enabled)
-    {
-        return;
-    }
-
-    const auto path = Common::Settings::GetSettingsPath(Common::Settings::kMonitorSettingsAppId);
-    HRESULT result  = E_FAIL;
-    if (! path.empty())
+    if (SUCCEEDED(result) && ! path.empty())
     {
         SHELLEXECUTEINFOW info{};
         info.cbSize = sizeof(info);
@@ -2964,7 +2961,7 @@ LRESULT OnMonitorFileSaveCompleted(HWND owner, LPARAM lParam)
     const uint64_t throughput =
         completion->durationUs == 0u ? completion->result.bytesWritten : (completion->result.bytesWritten * 1'000'000u) / completion->durationUs;
     Debug::Perf::EmitValue(L"monitor.file_save.throughput_bytes_per_sec", throughput, completion->result.hr);
-    if (completion->result.hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+    if (completion->result.cancelled)
     {
         UpdateStatusBar();
         return 0;
@@ -3012,6 +3009,7 @@ void EmitMonitorFileSaveSnapshotMetrics(const RedSalamanderMonitor::MonitorTextS
 #endif
         g_monitorFileSaveThread = std::thread([owner, target = std::move(target), snapshot = std::move(snapshot), state, generation]()
         {
+            RedSalamanderMonitor::CrashReports::PrepareOwnedWorker();
             const auto started       = std::chrono::steady_clock::now();
             uint64_t lastPostedBytes = 0u;
             RedSalamanderMonitor::MonitorFileExportResult result =
@@ -3624,6 +3622,61 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
         passed &= require(L"color view uses WARP", g_colorView.DebugUsesWarp());
     }
 
+    if (g_forceWarpRendering && ! g_monitorScrollbackSelfTestOptions.enabled && g_colorView.DebugHasRenderer())
+    {
+        using Fault           = ColorTextView::DebugRenderFault;
+        const HWND viewWindow = g_hColorView.get();
+        g_colorView.SetText(L"WARP render recovery fixture");
+        UpdateWindow(viewWindow);
+
+        const float initialFontSize = g_colorView.DebugFontSize();
+        g_colorView.DebugInjectRenderFault(Fault::Format, E_FAIL, 1);
+        g_colorView.SetFont(L"Consolas", initialFontSize + 2.f);
+        passed &= require(L"format failure preserves the active text format", g_colorView.DebugFontSize() == initialFontSize);
+
+        const auto recoverFrame = [&](Fault fault, HRESULT error, bool emptyAfterFailure)
+        {
+            const auto [paints, attempts, presents] = g_colorView.DebugFrameCounts();
+            g_colorView.DebugInjectRenderFault(fault, error, 1);
+            InvalidateRect(viewWindow, nullptr, FALSE);
+            UpdateWindow(viewWindow);
+            const bool failedOnce = g_colorView.DebugFrameCounts() == std::tuple{paints + 1, attempts + 1, presents} &&
+                                    (emptyAfterFailure ? g_colorView.DebugRendererIsEmpty() : g_colorView.DebugHasRenderer()) &&
+                                    GetUpdateRect(viewWindow, nullptr, FALSE) != FALSE;
+            UpdateWindow(viewWindow);
+            return failedOnce && g_colorView.DebugFrameCounts() == std::tuple{paints + 2, attempts + 2, presents + 1} && g_colorView.DebugHasRenderer() &&
+                   ! g_colorView.DebugRenderSuspended();
+        };
+
+        g_colorView.DebugResetRenderDevice();
+        passed &= require(L"failed backbuffer build rolls back and recovers", recoverFrame(Fault::Backbuffer, E_FAIL, true));
+        passed &= require(L"failed brush creation keeps the device and recovers", recoverFrame(Fault::Brush, E_FAIL, false));
+        passed &= require(L"transient EndDraw failure recovers on one retry", recoverFrame(Fault::EndDraw, E_FAIL, false));
+        passed &= require(L"Present device loss recovers with a fresh device", recoverFrame(Fault::Present, DXGI_ERROR_DEVICE_REMOVED, true));
+
+        const auto [paints, attempts, presents] = g_colorView.DebugFrameCounts();
+        g_colorView.DebugInjectRenderFault(Fault::EndDraw, E_FAIL, 8);
+        InvalidateRect(viewWindow, nullptr, FALSE);
+        UpdateWindow(viewWindow);
+        UpdateWindow(viewWindow);
+        const auto afterExhaustion = g_colorView.DebugFrameCounts();
+        const bool updatePending   = GetUpdateRect(viewWindow, nullptr, FALSE) != FALSE;
+        UpdateWindow(viewWindow);
+        passed &= require(L"persistent draw failure stops paint and present wakes",
+                          afterExhaustion == std::tuple{paints + 2, attempts + 2, presents} && ! updatePending &&
+                              g_colorView.DebugFrameCounts() == afterExhaustion && g_colorView.DebugRenderSuspended() && g_colorView.DebugRendererIsEmpty(),
+                          std::format(L"paint={} frame={} present={}",
+                                      std::get<0>(afterExhaustion) - paints,
+                                      std::get<1>(afterExhaustion) - attempts,
+                                      std::get<2>(afterExhaustion) - presents));
+        g_colorView.DebugInjectRenderFault(Fault::EndDraw, S_OK, 0);
+        g_colorView.RefreshMonitorAdapter(true);
+        UpdateWindow(viewWindow);
+        passed &= require(L"display change restores rendering after the retry budget",
+                          g_colorView.DebugFrameCounts() == std::tuple{paints + 3, attempts + 3, presents + 1} && g_colorView.DebugHasRenderer() &&
+                              ! g_colorView.DebugRenderSuspended());
+    }
+
     g_colorView.SetText(L"clear state regression");
     g_colorView.DebugSetSelectionState(2u, 7u, 5u);
     g_colorView.ClearText();
@@ -3976,6 +4029,14 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
 
 namespace
 {
+struct MonitorSettingsEditorResult
+{
+    std::filesystem::path path;
+    std::optional<Common::Settings::SettingsFileStamp> inputStamp;
+    std::optional<Common::Settings::SettingsFileStamp> createdStamp;
+    HRESULT status = E_FAIL;
+};
+
 class MonitorWindow final
 {
 public:
@@ -3992,15 +4053,78 @@ public:
     }
 
     [[nodiscard]] HWND Create(HINSTANCE instance, int showCommand);
+    void FinishSettingsIo() noexcept;
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void StartSettingsEditor(HWND owner);
+    void AcceptSettingsEditorVersion() noexcept;
 
     wil::unique_hwnd _window;
     SettingsWatcher _settingsWatcher;
+    std::shared_ptr<MonitorSettingsEditorResult> _settingsEditorResult;
+    std::jthread _settingsEditorWorker;
     bool _retainAuthoredPlacement = false;
+    bool _saveSettingsOnExit      = false;
 };
+
+void MonitorWindow::StartSettingsEditor(HWND owner)
+{
+    if (g_monitorChromeSelfTest.enabled)
+        return;
+    if (_settingsEditorWorker.joinable())
+    {
+        if (WaitForSingleObject(_settingsEditorWorker.native_handle(), 0) != WAIT_OBJECT_0)
+            return;
+        _settingsEditorWorker.join();
+        AcceptSettingsEditorVersion();
+    }
+
+    auto result        = std::make_shared<MonitorSettingsEditorResult>();
+    result->inputStamp = g_settings.persistence.expectedFileStamp;
+    using Notification = std::shared_ptr<MonitorSettingsEditorResult>;
+    try
+    {
+        _settingsEditorWorker = std::jthread([owner, result, notification = std::make_unique<Notification>(result), snapshot = g_settings]() mutable noexcept
+        {
+            RedSalamanderMonitor::CrashReports::PrepareOwnedWorker();
+            bool created       = false;
+            const auto started = std::chrono::steady_clock::now();
+            result->status     = Common::Settings::MaterializeMonitorSettingsFile(snapshot, result->path, created);
+            if (created)
+                result->createdStamp = snapshot.persistence.expectedFileStamp;
+            Debug::Perf::EmitDurationUs(L"monitor.settings.editor_prepare_us", Debug::Perf::ElapsedUs(started), created ? 1u : 0u, 0u, result->status);
+            static_cast<void>(PostMessagePayload(owner, kMsgMonitorSettingsFileReady, 0, std::move(notification)));
+        });
+        _settingsEditorResult = std::move(result);
+    }
+    catch (const std::system_error& error)
+    {
+        _settingsEditorResult.reset();
+        OpenMonitorSettingsEditor(owner, {}, MonitorThreadStartFailureHresult(error));
+    }
+}
+
+void MonitorWindow::AcceptSettingsEditorVersion() noexcept
+{
+    if (_settingsEditorResult && _settingsEditorResult->createdStamp && g_settings.persistence.expectedFileStamp == _settingsEditorResult->inputStamp)
+    {
+        g_settings.persistence.expectedFileStamp = _settingsEditorResult->createdStamp;
+        g_settings.persistence.savePermission    = Common::Settings::SettingsSavePermission::Automatic;
+    }
+}
+
+void MonitorWindow::FinishSettingsIo() noexcept
+{
+    if (_settingsEditorWorker.joinable())
+    {
+        _settingsEditorWorker.join();
+        AcceptSettingsEditorVersion();
+    }
+    if (_saveSettingsOnExit)
+        PersistMonitorSettings();
+}
 } // namespace
 
 INT_PTR CALLBACK About(HWND, UINT, WPARAM, LPARAM);
@@ -4176,13 +4300,15 @@ Localization::LanguagePreference GetLanguagePreferenceFromSettings(const Common:
 // Separate function with C++ objects (cannot use __try/__except)
 static int RunApplication(HINSTANCE hInstance, int nCmdShow)
 {
-    namespace CrashReports           = RedSalamanderMonitor::CrashReports;
-    const bool crashProbe            = HasCommandLineArg(L"--crash-probe");
-    const bool crashWorkerProbe      = HasCommandLineArg(L"--crash-probe-worker");
-    const bool failureReportSelfTest = HasCommandLineArg(L"--failure-report-self-test");
+    namespace CrashReports            = RedSalamanderMonitor::CrashReports;
+    const bool crashProbe             = HasCommandLineArg(L"--crash-probe");
+    const bool crashWorkerProbe       = HasCommandLineArg(L"--crash-probe-worker");
+    const bool crashWatcherAllocation = HasCommandLineArg(L"--crash-probe-watcher-allocation");
+    const bool crashLayoutAllocation  = HasCommandLineArg(L"--crash-probe-layout-allocation");
+    const bool failureReportSelfTest  = HasCommandLineArg(L"--failure-report-self-test");
 #if ! defined(ENABLE_TESTS)
-    if (crashProbe || crashWorkerProbe || failureReportSelfTest || HasCommandLineArg(kMonitorChromeSelfTestArg) ||
-        HasCommandLineArg(kMonitorScrollbackSelfTestArg))
+    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation || failureReportSelfTest ||
+        HasCommandLineArg(kMonitorChromeSelfTestArg) || HasCommandLineArg(kMonitorScrollbackSelfTestArg))
         return ERROR_NOT_SUPPORTED;
 #else
     if (failureReportSelfTest)
@@ -4228,15 +4354,44 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     }
 
 #if defined(ENABLE_TESTS)
-    if (crashProbe || crashWorkerProbe)
+    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation)
     {
         RedSalamander::TestSupport::RouteFailureReportsAwayFromDialogs();
         std::error_code error;
-        const auto directory = RedSalamander::TestSupport::AcquireTestDirectory({L"crash-probes", crashWorkerProbe ? L"worker" : L"main", L""}, error);
+        const wchar_t* probe = L"main";
+        if (crashWorkerProbe)
+            probe = L"worker";
+        else if (crashWatcherAllocation)
+            probe = L"watcher-allocation";
+        else if (crashLayoutAllocation)
+            probe = L"layout-allocation";
+        const auto directory = RedSalamander::TestSupport::AcquireTestDirectory({L"crash-probes", probe, L""}, error);
         if (error || directory.empty())
             return ERROR_ACCESS_DENIED;
         if (const HRESULT installed = CrashReports::Install(directory); FAILED(installed))
             return static_cast<int>(installed);
+
+        if (crashWatcherAllocation)
+        {
+            const wil::unique_hwnd window(CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr));
+            SettingsWatcher watcher;
+            watcher.DebugFailWatchAllocation();
+            const HRESULT started = watcher.Start(window.get(), directory / L"fixture.settings.json");
+            return FAILED(started) ? static_cast<int>(started) : ERROR_GEN_FAILURE;
+        }
+        if (crashLayoutAllocation)
+        {
+            try
+            {
+                ColorTextView::DebugForceLayoutAllocationFailure();
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Match the production Win32 and thread-pool noexcept entry boundaries.
+                std::terminate();
+            }
+            return ERROR_GEN_FAILURE;
+        }
 
         const auto fault = []() noexcept
         {
@@ -4252,6 +4407,10 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
             std::atomic<bool> start{false};
             const auto worker = [&]() noexcept
             {
+                CrashReports::PrepareOwnedWorker();
+                ULONG reservedBytes = 0;
+                if (! SetThreadStackGuarantee(&reservedBytes) || reservedBytes < CrashReports::kCrashStackReserve)
+                    return;
                 start.wait(false, std::memory_order_acquire);
                 fault();
             };
@@ -4500,6 +4659,8 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         }
     }
 
+    mainWindow.FinishSettingsIo();
+
     if (g_monitorChromeSelfTest.enabled && ! g_monitorChromeSelfTest.completed)
     {
         FinalizeMonitorChromeSelfTest(false, L"Monitor selftest ended before completion.");
@@ -4603,7 +4764,7 @@ HWND MonitorWindow::Create(HINSTANCE hInstance, int nCmdShow)
     if (! g_monitorChromeSelfTest.enabled)
     {
         const auto path       = Common::Settings::GetSettingsPath(Common::Settings::kMonitorSettingsAppId);
-        const HRESULT watched = _settingsWatcher.Start(hWnd, path.parent_path());
+        const HRESULT watched = _settingsWatcher.Start(hWnd, path);
         if (FAILED(watched))
         {
             DBGOUT_ERROR(L"Settings watcher failed to start (hr=0x{:08X}).\n", static_cast<unsigned long>(watched));
@@ -4784,21 +4945,9 @@ LRESULT OnCreateMainWindow(HWND hWnd)
     {
         g_etwListener                = std::make_unique<EtwListener>();
         const DWORD monitorProcessId = GetCurrentProcessId();
-        const bool etwStarted        = g_etwListener->Start([monitorProcessId](const Debug::InfoParam& info, const std::wstring& message)
-        {
-            if (! RedSalamanderMonitor::ShouldAcceptEtwEventForDisplay(info, monitorProcessId))
-            {
-                return;
-            }
-
-            std::wstring normalizedMsg = message;
-            while (! normalizedMsg.empty() && (normalizedMsg.back() == L'\n' || normalizedMsg.back() == L'\r'))
-            {
-                normalizedMsg.pop_back();
-            }
-
-            g_colorView.QueueEtwEvent(info, std::move(normalizedMsg));
-        });
+        const bool etwStarted =
+            g_etwListener->Start([delivery = g_colorView.GetEtwDelivery(), monitorProcessId](const Debug::InfoParam& info, const std::wstring& message)
+        { delivery->Deliver(info, message, monitorProcessId); });
 
         if (! etwStarted)
         {
@@ -4939,7 +5088,6 @@ LRESULT OnCommandMainWindow(HWND hWnd, UINT id, UINT codeNotify, HWND hwndCtl)
             UpdateStatusBar();
             break;
         case IDM_FILE_OPEN: DoFileOpen(hWnd); break;
-        case IDM_FILE_OPEN_SETTINGS: DoOpenSettingsFile(hWnd); break;
         case IDM_FILE_SAVE_AS: DoFileSaveAs(hWnd); break;
         case IDM_EDIT_COPY: g_colorView.CopySelection(); break;
         case IDM_EDIT_FIND: g_colorView.ShowFind(); break;
@@ -5139,18 +5287,12 @@ LRESULT OnPaintMainWindow(HWND hWnd)
     return 0;
 }
 
-LRESULT OnDestroyMainWindow(HWND hWnd, bool retainAuthoredPlacement)
+LRESULT OnDestroyMainWindow(HWND hWnd)
 {
-    if (! g_monitorChromeSelfTest.enabled)
-    {
-        SaveMonitorSettings(hWnd, retainAuthoredPlacement);
-    }
     KillTimer(hWnd, kStatusBarTimerId);
 
-    // IMPORTANT: Shutdown order matters for thread safety.
-    // 1. Stop ETW listener first (stops worker thread that calls QueueEtwEvent on g_colorView)
-    // 2. Then destroy the color view (safe because no more cross-thread PostMessage calls)
-    // Reversing this order risks use-after-free: worker thread could PostMessage to destroyed HWND.
+    // Close delivery before stopping the trace. An admitted callback can outlive the bounded wait.
+    g_colorView.RevokeEtwDelivery();
     if (g_etwListener)
     {
         g_etwListener->Stop();
@@ -5239,16 +5381,45 @@ LRESULT MonitorWindow::HandleMessage(HWND hWnd, UINT message, WPARAM wParam, LPA
         case kMsgMonitorFileOpenCompleted: return OnMonitorFileOpenCompleted(hWnd, lParam);
         case kMsgMonitorFileSaveProgress: return OnMonitorFileSaveProgress(hWnd, lParam);
         case kMsgMonitorFileSaveCompleted: return OnMonitorFileSaveCompleted(hWnd, lParam);
+        case kMsgMonitorSettingsFileReady:
+        {
+            auto notification = TakeMessagePayload<std::shared_ptr<MonitorSettingsEditorResult>>(hWnd, message, lParam);
+            if (notification && *notification == _settingsEditorResult && _settingsEditorWorker.joinable())
+            {
+                _settingsEditorWorker.join();
+                AcceptSettingsEditorVersion();
+                auto result = std::exchange(_settingsEditorResult, nullptr);
+                OpenMonitorSettingsEditor(hWnd, result->path, result->status);
+            }
+            return 0;
+        }
         case SettingsWatcher::ChangedMessage:
             _settingsWatcher.Acknowledge();
-            if (! g_monitorChromeSelfTest.enabled)
+            if (const HRESULT status = _settingsWatcher.Status(); FAILED(status))
+            {
+                Debug::Warning(L"RedMonitor settings live reload is unavailable: 0x{:08X}", status);
+            }
+            else if (! g_monitorChromeSelfTest.enabled)
             {
                 ReloadMonitorSettings(hWnd, _retainAuthoredPlacement);
             }
             return 0;
-        case WM_COMMAND: return OnCommandMainWindow(hWnd, LOWORD(wParam), HIWORD(wParam), reinterpret_cast<HWND>(lParam));
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDM_FILE_OPEN_SETTINGS)
+            {
+                StartSettingsEditor(hWnd);
+                return 0;
+            }
+            return OnCommandMainWindow(hWnd, LOWORD(wParam), HIWORD(wParam), reinterpret_cast<HWND>(lParam));
         case WM_PAINT: return OnPaintMainWindow(hWnd);
-        case WM_DESTROY: _settingsWatcher.Stop(); return OnDestroyMainWindow(hWnd, _retainAuthoredPlacement);
+        case WM_DESTROY:
+            _settingsWatcher.Stop();
+            if (! g_monitorChromeSelfTest.enabled)
+            {
+                CaptureMonitorSettings(hWnd, _retainAuthoredPlacement);
+                _saveSettingsOnExit = true;
+            }
+            return OnDestroyMainWindow(hWnd);
         case WM_NCDESTROY:
             _settingsWatcher.Stop();
             static_cast<void>(DrainPostedPayloadsForWindow(hWnd));

@@ -11,7 +11,8 @@ optional. The [extraction plan](../Plans/WIP/RedMonitorExtraction_2026-10-21.md)
 - The settings app ID is `RedMonitor`. The folder is `%LOCALAPPDATA%\RedMonitor\Settings\`
   (`FOLDERID_LocalAppData`, then the `LOCALAPPDATA` environment variable). Release reads and writes
   `RedMonitor.settings.json`. Debug uses `RedMonitor-debug.settings.json`. The product version does not affect the name.
-- **File > Open Settings File** opens the active profile in the system's associated editor.
+- **File > Open Settings File** prepares the active profile on an owned worker and opens it in the associated editor.
+  A vacant path receives the current viewer settings through guarded creation. A competing creation takes precedence.
 - The version 16 document owns the `monitor` options, theme, the placement under `windows.MonitorWindow`, and
   the `ui` settings `language`, `compactMode`, `reducedMotion` and `windowBackdrop`.
 
@@ -21,11 +22,12 @@ When the canonical profile is absent, Release tries `RedSalamanderMonitor-7.0.se
 `RedSalamanderMonitor.settings.json` under `%LOCALAPPDATA%\RedSalamander\Settings\`. Debug first tries the
 legacy Debug profile, then the independent Release profile, then the same legacy Release candidates.
 
-If those profiles are absent, the matching legacy main RedSalamander profile can supply its historical `monitor`
+If those profiles are unusable or absent, the matching legacy main RedSalamander profile can supply its historical `monitor`
 section. Import from the main profile is limited to that section.
 
 The viewer imports only settings it owns. It preserves source files byte for byte for rollback, including
-malformed and read-only files. Missing or unusable inputs yield viewer defaults. The first write requires
+malformed and read-only files. A failed candidate leaves its source intact and search continues in order.
+Viewer defaults are used after the candidate list is exhausted. The first write requires
 a vacant canonical path and preserves a concurrent creation. A readable winning profile takes precedence.
 
 ## Schema and reading
@@ -40,8 +42,8 @@ a vacant canonical path and preserves a concurrent creation. A readable winning 
 
 - RedMonitor starts with default settings when the selected profile cannot be used and records the reason
   (`SettingsLoadRecoveryReason`). Readable JSON outside the settings contract stays at its path.
-- Individual unusable viewer fields take their defaults. Unknown top-level members in the current canonical profile
-  are retained across saves.
+- Individual unusable viewer fields take their defaults. Serialization writes only the typed settings owned by the
+  monitor schema. Unknown top-level members in the current canonical profile are retained across saves.
 - A canonical file with malformed JSON is moved aside to `<file name>.bad.<UTC yyyyMMddTHHmmssZ>` in the same folder
   (with a numeric suffix when that name exists), guarded by the identity stamp read at load.
 - A successful backup allows a defaults template at the canonical name. The write requires the name to still be absent.
@@ -50,11 +52,11 @@ a vacant canonical path and preserves a concurrent creation. A readable winning 
 
 ## Live settings
 
-A worker waits on the canonical profile's directory and a stop event. The parent-directory notification lets it
-attach when the settings directory appears. It coalesces notifications into a single pending window message. The
-UI thread checks the file's identity stamp and reads changed settings through the no-recovery loader. A failed
-read keeps the current settings and the on-disk bytes. The watcher joins before the viewer saves or destroys its
-window.
+A worker waits on the profile directory and a stop event. A nonrecursive watch on the nearest available parent
+lets it re-arm as missing components appear. Only an observed profile change wakes the settings UI, and pending
+notices coalesce. The UI rechecks the file's identity stamp and reads changed settings through the no-recovery
+loader. A failed read keeps current settings and on-disk bytes. The watcher reports an unavailable watch and follows
+the host's fatal policy for unexpected allocation failure. It joins before window destruction.
 
 Accepted edits update the viewer's theme, toolbar, line numbers, always-on-top state, IDs, auto-scroll, filter and
 retention limits. An edited or removed saved window placement takes effect on the next start and is preserved at
@@ -62,8 +64,8 @@ shutdown. Language also takes effect on the next start. The watcher follows the 
 
 ## Saving
 
-- Settings are saved when the main window is destroyed, except in the chrome self-test. A live reload performs no
-  save, backup or recovery.
+- Window destruction captures viewer settings and placement. The commit runs after the main message loop and pending
+  editor preparation finish. The chrome self-test uses in-memory settings. Live reload uses the read-only loader.
 - A save goes through `support/LocalFileTransaction.h`. It flushes a same-directory temporary and atomically replaces
   the previous file. A failed save preserves the target. [Architecture](Core_Architecture.md)
 - A save compares the file's identity stamp (volume, file index, last write time, size) with the one recorded at

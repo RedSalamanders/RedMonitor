@@ -39,7 +39,7 @@ namespace RedSalamanderMonitor::Testing
     for (size_t index = 0; index < reports.size(); ++index)
     {
         reports[index] = root / (L"RedMonitor-report-" + std::to_wstring(index) + L".dmp");
-        if (! write(reports[index], "dump", 4))
+        if (! write(reports[index], "MDMP", 4))
             return false;
         std::filesystem::last_write_time(reports[index], oldest + std::chrono::minutes(index), error);
         if (error)
@@ -60,13 +60,43 @@ namespace RedSalamanderMonitor::Testing
         if (! std::filesystem::exists(reports[index]))
             return false;
 
-    const auto marker = root / L"pending.txt";
-    const auto name   = reports.back().filename().native();
-    if (! write(marker, reinterpret_cast<const char*>(name.data()), static_cast<std::streamsize>(name.size() * sizeof(wchar_t))))
+    const auto marker      = root / L"pending.txt";
+    const auto writeNotice = [&](const std::filesystem::path& file, const std::filesystem::path& report)
+    {
+        const auto name = report.filename().native();
+        return write(file, reinterpret_cast<const char*>(name.data()), static_cast<std::streamsize>(name.size() * sizeof(wchar_t)));
+    };
+    if (! write(marker, "x", 1) || CrashReports::TakePendingNotice(root, true) || std::filesystem::exists(marker) || ! writeNotice(marker, reports.back()))
         return false;
 
     if (CrashReports::TakePendingNotice(root, false) || ! std::filesystem::exists(marker))
         return false;
-    return CrashReports::TakePendingNotice(root, true) == reports.back() && ! std::filesystem::exists(marker) && ! CrashReports::TakePendingNotice(root, true);
+
+    CrashReports::BeforeNextNoticeReadForTest([](void*) noexcept { return false; }, nullptr);
+    if (CrashReports::TakePendingNotice(root, true) || std::filesystem::exists(marker) || ! std::filesystem::exists(reports.back()))
+        return false;
+
+    struct CompetingNotice
+    {
+        std::filesystem::path incoming;
+        std::filesystem::path marker;
+        bool refused = false;
+    } competing{root / L"second-marker.txt", marker};
+    const auto& secondReport = reports[reports.size() - 2];
+    if (! writeNotice(marker, reports.back()) || ! writeNotice(competing.incoming, secondReport))
+        return false;
+    CrashReports::BeforeNextNoticeReadForTest(
+        [](void* context) noexcept
+    {
+        auto& pending   = *static_cast<CompetingNotice*>(context);
+        pending.refused = ! MoveFileExW(pending.incoming.c_str(), pending.marker.c_str(), MOVEFILE_REPLACE_EXISTING);
+        return true;
+    },
+        &competing);
+    if (CrashReports::TakePendingNotice(root, true) != reports.back() || ! competing.refused ||
+        ! MoveFileExW(competing.incoming.c_str(), marker.c_str(), MOVEFILE_REPLACE_EXISTING))
+        return false;
+    return CrashReports::TakePendingNotice(root, true) == secondReport && ! std::filesystem::exists(marker) && ! CrashReports::TakePendingNotice(root, true) &&
+           std::filesystem::exists(reports.back()) && std::filesystem::exists(secondReport);
 }
 } // namespace RedSalamanderMonitor::Testing

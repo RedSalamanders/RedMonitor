@@ -986,6 +986,10 @@ COMMON_API HRESULT TryLoadSettingsNoRecovery(std::wstring_view appId, Settings& 
 // - S_FALSE: file missing
 // - failure HRESULT: unexpected I/O error while querying the file
 COMMON_API HRESULT TryGetSettingsFileStamp(std::wstring_view appId, SettingsFileStamp& out) noexcept;
+COMMON_API HRESULT TryGetSettingsFileStampAt(const std::filesystem::path& path, SettingsFileStamp& out) noexcept;
+
+// Reuse a safe current profile, or publish the supplied viewer snapshot only at a vacant name.
+COMMON_API HRESULT MaterializeMonitorSettingsFile(Settings& snapshot, std::filesystem::path& path, bool& created) noexcept;
 
 // Moves the exact settings revision presented to the user to the standard timestamped backup path.
 // A changed, created, or deleted target returns ERROR_REVISION_MISMATCH without moving either revision.

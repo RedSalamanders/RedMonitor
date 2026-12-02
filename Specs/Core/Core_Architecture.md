@@ -36,4 +36,10 @@ file with writes denied, verifies the path again before each replacement path an
 conflict when the destination changed or the filesystem cannot protect its identity. The final
 name check and replacement remain separate filesystem operations. A new path uses atomic creation
 and preserves any competing file. Failed or cancelled exports preserve the destination and the log
-document. UI publication rejects stale completions.
+document. Export and settings publication require an ordinary file and ordinary parent directories. The transaction
+holds the parent chain against rename or deletion through publication and temporary cleanup. Reparse targets and
+ancestors are refused. Provider fallback requires the same file guard and version check through classic replacement.
+
+A save completion carries its terminal result. A pre-publication abort is cancellation when the operation's own
+stop request accounts for it. An unsolicited abort surfaces the save error. A stop after publication preserves success.
+UI publication rejects stale completions.

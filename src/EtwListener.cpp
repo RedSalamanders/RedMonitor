@@ -1,7 +1,9 @@
 #include "EtwListener.h"
+#include "CrashReports.h"
 #include "Helpers.h" // For Debug::InfoParam definition
 #include <exception>
 #include <new>
+#include <system_error>
 #include <vector>
 
 #pragma warning(push)
@@ -33,6 +35,22 @@ struct EtwListener::CallbackState final
 #endif
 };
 
+namespace
+{
+struct SessionProperties final
+{
+    EVENT_TRACE_PROPERTIES properties{};
+    // The local session name contains a fixed prefix, a DWORD PID and an unsigned counter.
+    wchar_t loggerName[64]{};
+
+    SessionProperties() noexcept
+    {
+        properties.Wnode.BufferSize = sizeof(SessionProperties);
+        properties.LoggerNameOffset = offsetof(SessionProperties, loggerName);
+    }
+};
+} // namespace
+
 EtwListener::EtwListener() : _sessionHandle(INVALID_PROCESSTRACE_HANDLE), _traceHandle(INVALID_PROCESSTRACE_HANDLE)
 {
 }
@@ -47,7 +65,7 @@ bool EtwListener::Start(EventCallback callback, ULONG enableTimeoutMs)
     _lastErrorCode = ERROR_SUCCESS;
     _lastError.clear();
 
-    if (IsRunning())
+    if (_workerThread.joinable() || _sessionHandle != INVALID_PROCESSTRACE_HANDLE || _traceHandle != INVALID_PROCESSTRACE_HANDLE)
     {
         _lastError     = L"Listener is already running";
         _lastErrorCode = ERROR_ALREADY_EXISTS;
@@ -66,26 +84,23 @@ bool EtwListener::Start(EventCallback callback, ULONG enableTimeoutMs)
     // Each instance owns a unique session. Never stop a session merely because its name matches.
     static std::atomic<unsigned long> nextSession{0};
     _sessionName = std::format(L"RedMonitor_{}_{}", GetCurrentProcessId(), nextSession.fetch_add(1));
-    std::vector<BYTE> sessionBuffer(sizeof(EVENT_TRACE_PROPERTIES) + (_sessionName.size() + 1) * sizeof(wchar_t));
-    auto* props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(sessionBuffer.data());
+    SessionProperties session;
+    auto* props = &session.properties;
     // Create new session properties with optimized buffer configuration
     // Buffer settings tuned for high-frequency event generation:
     //   MinimumBuffers: 8 (vs. default 4) for better baseline capacity
     //   MaximumBuffers: 128 (vs. 64) to handle burst traffic
     //   BufferSize: 256 KB (vs. default 64 KB) for reduced overhead
     //   Total capacity: 8-32 MB (vs. previous 256 KB-4 MB)
-    ZeroMemory(props, sessionBuffer.size());
-    props->Wnode.BufferSize    = static_cast<ULONG>(sessionBuffer.size());
     props->Wnode.Flags         = WNODE_FLAG_TRACED_GUID;
     props->Wnode.ClientContext = 1;                                       // Use QPC for timestamp
     props->Wnode.Guid          = GUID{0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}}; // GUID_NULL equivalent
     props->LogFileMode         = EVENT_TRACE_REAL_TIME_MODE;
-    props->LoggerNameOffset    = sizeof(EVENT_TRACE_PROPERTIES);
     props->BufferSize          = 256; // 256 KB per buffer (increased from default 64 KB)
     props->MinimumBuffers      = 8;   // Increased from 4
     props->MaximumBuffers      = 128; // Increased from 64
     props->FlushTimer          = 1;   // Flush every second
-    wcscpy_s(reinterpret_cast<wchar_t*>(sessionBuffer.data() + props->LoggerNameOffset), _sessionName.size() + 1, _sessionName.c_str());
+    wcscpy_s(session.loggerName, _sessionName.c_str());
 
     // Start the trace session
     ULONG result = StartTrace(&_sessionHandle, _sessionName.c_str(), props);
@@ -108,6 +123,7 @@ bool EtwListener::Start(EventCallback callback, ULONG enableTimeoutMs)
         _sessionHandle = INVALID_PROCESSTRACE_HANDLE;
         return false;
     }
+    auto rollback = wil::scope_exit([this] { Stop(); });
 
     // Enable the provider
     result = EnableTraceEx2(_sessionHandle,
@@ -123,8 +139,6 @@ bool EtwListener::Start(EventCallback callback, ULONG enableTimeoutMs)
     {
         _lastErrorCode = result;
         _lastError     = std::format(L"Failed to enable ETW provider: error 0x{:08X}", static_cast<unsigned long>(result));
-        ControlTrace(_sessionHandle, nullptr, props, EVENT_TRACE_CONTROL_STOP);
-        _sessionHandle = INVALID_PROCESSTRACE_HANDLE;
         return false;
     }
 
@@ -142,13 +156,15 @@ bool EtwListener::Start(EventCallback callback, ULONG enableTimeoutMs)
         const ULONG errorCode = ::GetLastError();
         _lastErrorCode        = errorCode;
         _lastError            = std::format(L"Failed to open ETW trace: error 0x{:08X}", static_cast<unsigned long>(errorCode));
-        ControlTrace(_sessionHandle, nullptr, props, EVENT_TRACE_CONTROL_STOP);
-        _sessionHandle = INVALID_PROCESSTRACE_HANDLE;
         return false;
     }
 
+    if (! StartConsumerWorker(_traceHandle, callbackState, ProcessTraceConsumer, nullptr))
+    {
+        return false;
+    }
     _callbackState = callbackState;
-    StartConsumerWorker(_traceHandle, callbackState, ProcessTraceConsumer, nullptr);
+    rollback.release();
 
     return true;
 }
@@ -159,24 +175,44 @@ ULONG EtwListener::ProcessTraceConsumer(void*, TRACEHANDLE traceHandle) noexcept
     return ProcessTrace(&stableTraceHandle, 1, nullptr, nullptr);
 }
 
-void EtwListener::StartConsumerWorker(TRACEHANDLE traceHandle,
+bool EtwListener::StartConsumerWorker(TRACEHANDLE traceHandle,
                                       const std::shared_ptr<CallbackState>& callbackState,
                                       ProcessTraceFunction processTrace,
                                       void* processTraceContext)
 {
     // The worker receives the handle by value and owns the callback state. Stop can close its copy without
     // mutating ProcessTrace's local handle, and a bounded fallback cannot dangle EVENT_RECORD::UserContext.
-    callbackState->running.store(true, std::memory_order_release);
-    _workerThread = std::jthread([traceHandle, callbackState, processTrace, processTraceContext]([[maybe_unused]] std::stop_token stopToken) noexcept
+    try
     {
-        const ULONG result = processTrace(processTraceContext, traceHandle);
-        if (result != ERROR_SUCCESS && result != ERROR_CANCELLED)
+#if defined(ENABLE_TESTS)
+        if (std::exchange(_debugFailWorkerStart, false))
         {
-            Debug::Warning(L"ProcessTrace ended with error: 0x{:08X}", static_cast<unsigned long>(result));
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
         }
-        callbackState->accepting.store(false, std::memory_order_release);
-        callbackState->running.store(false, std::memory_order_release);
-    });
+#endif
+        _workerThread = std::jthread([traceHandle, callbackState, processTrace, processTraceContext]() noexcept
+        {
+            RedSalamanderMonitor::CrashReports::PrepareOwnedWorker();
+            callbackState->running.store(true, std::memory_order_release);
+            if (callbackState->accepting.load(std::memory_order_acquire))
+            {
+                const ULONG result = processTrace(processTraceContext, traceHandle);
+                if (result != ERROR_SUCCESS && result != ERROR_CANCELLED && callbackState->accepting.load(std::memory_order_acquire))
+                {
+                    Debug::Warning(L"ProcessTrace ended with error: 0x{:08X}", static_cast<unsigned long>(result));
+                }
+            }
+            callbackState->accepting.store(false, std::memory_order_release);
+            callbackState->running.store(false, std::memory_order_release);
+        });
+        return true;
+    }
+    catch (const std::system_error&)
+    {
+        _lastErrorCode = ERROR_NO_SYSTEM_RESOURCES;
+        _lastError     = L"Could not start the ETW consumer worker";
+        return false;
+    }
 }
 
 #if defined(ENABLE_TESTS)
@@ -185,7 +221,9 @@ bool EtwListener::DebugStartConsumerForTesting(TRACEHANDLE traceHandle,
                                                DebugCloseTraceFunction closeTrace,
                                                std::shared_ptr<void> context,
                                                DWORD shutdownTimeoutMs,
-                                               HANDLE* workerHandle)
+                                               HANDLE* workerHandle,
+                                               DebugStopSessionFunction stopSession,
+                                               bool failWorkerStart)
 {
     if (_workerThread.joinable() || ! processTrace || ! closeTrace || ! context || ! workerHandle || traceHandle == INVALID_PROCESSTRACE_HANDLE)
     {
@@ -197,10 +235,21 @@ bool EtwListener::DebugStartConsumerForTesting(TRACEHANDLE traceHandle,
     _callbackState                   = callbackState;
     _traceHandle                     = traceHandle;
     _debugCloseTrace                 = closeTrace;
+    _debugStopSession                = stopSession;
+    _debugFailWorkerStart            = failWorkerStart;
     _shutdownTimeoutMs               = shutdownTimeoutMs;
-    StartConsumerWorker(traceHandle, callbackState, processTrace, callbackState->debugTraceContext.get());
+    auto rollback                    = wil::scope_exit([this] { Stop(); });
+    if (! StartConsumerWorker(traceHandle, callbackState, processTrace, callbackState->debugTraceContext.get()))
+    {
+        return false;
+    }
     const HANDLE process = GetCurrentProcess();
-    return DuplicateHandle(process, _workerThread.native_handle(), process, workerHandle, SYNCHRONIZE, FALSE, 0) != FALSE;
+    if (! DuplicateHandle(process, _workerThread.native_handle(), process, workerHandle, SYNCHRONIZE, FALSE, 0))
+    {
+        return false;
+    }
+    rollback.release();
+    return true;
 }
 #endif
 
@@ -210,6 +259,25 @@ void EtwListener::Stop()
     if (callbackState)
     {
         callbackState->accepting.store(false, std::memory_order_release);
+    }
+
+    // Stop only our kernel session before closing the consumer and waiting on it.
+    // This buffer has space for any name we generate and requires no shutdown allocation.
+#if defined(ENABLE_TESTS)
+    if (_debugStopSession)
+    {
+        _debugStopSession(callbackState->debugTraceContext.get());
+    }
+#endif
+    if (_sessionHandle != INVALID_PROCESSTRACE_HANDLE)
+    {
+        SessionProperties session;
+        const auto sessionHandle = std::exchange(_sessionHandle, INVALID_PROCESSTRACE_HANDLE);
+        const ULONG result       = ControlTrace(sessionHandle, nullptr, &session.properties, EVENT_TRACE_CONTROL_STOP);
+        if (result != ERROR_SUCCESS && result != ERROR_WMI_INSTANCE_NOT_FOUND)
+        {
+            Debug::Warning(L"ETW session stop failed: 0x{:08X}", result);
+        }
     }
 
     // Close the consumer handle without mutating the worker-local handle passed to ProcessTrace.
@@ -225,20 +293,12 @@ void EtwListener::Stop()
         else
 #endif
         {
-            static_cast<void>(CloseTrace(traceHandle));
+            const ULONG result = CloseTrace(traceHandle);
+            if (result != ERROR_SUCCESS && result != ERROR_CTX_CLOSE_PENDING)
+            {
+                Debug::Warning(L"ETW consumer close failed: 0x{:08X}", result);
+            }
         }
-    }
-
-    // Stop the real-time trace session before waiting on the consumer worker so ProcessTrace
-    // unblocks immediately instead of waiting for the session FlushTimer to expire.
-    if (_sessionHandle != INVALID_PROCESSTRACE_HANDLE)
-    {
-        std::vector<BYTE> sessionBuffer(sizeof(EVENT_TRACE_PROPERTIES) + (_sessionName.size() + 1) * sizeof(wchar_t));
-        auto* props             = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(sessionBuffer.data());
-        props->Wnode.BufferSize = static_cast<ULONG>(sessionBuffer.size());
-        props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        ControlTrace(_sessionHandle, nullptr, props, EVENT_TRACE_CONTROL_STOP);
-        _sessionHandle = INVALID_PROCESSTRACE_HANDLE;
     }
 
     if (_workerThread.joinable())
@@ -263,6 +323,7 @@ void EtwListener::Stop()
 
 #if defined(ENABLE_TESTS)
     _debugCloseTrace   = nullptr;
+    _debugStopSession  = nullptr;
     _shutdownTimeoutMs = 5'000u;
 #endif
 }
