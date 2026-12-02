@@ -1,0 +1,1 @@
+- Identify the installer receipt by its new run path so hosted Full qualification can retain the current result even when runner timestamps overlap.

@@ -96,10 +96,13 @@ $probe = Invoke-CiAssertionProbe -Context $context -Executable ".build/$Platform
 if ($Phase -eq 'Qualification') {
     if ($manualFull -and $Configuration -ceq 'Release') {
         Run 'build.ps1' ($profile + @('-BuildNumber',$number,'-ProductionOnly','-ViewerTests','false'))
-        $installationStarted = [DateTime]::UtcNow
+        $installationRoot = Join-Path $root '.build/installation-tests'
+        $existingReceipts = @(if (Test-Path -LiteralPath $installationRoot -PathType Container) {
+            Get-ChildItem -LiteralPath $installationRoot -Recurse -File -Filter 'receipt.json' | ForEach-Object FullName
+        })
         Run 'test.ps1' ($profile + @('-SkipBuild','-Suites','ContainedInstallation'))
-        $installations = @(Get-ChildItem -LiteralPath (Join-Path $root '.build/installation-tests') -Recurse -File -Filter 'receipt.json' |
-            Where-Object LastWriteTimeUtc -ge $installationStarted)
+        $installations = @(Get-ChildItem -LiteralPath $installationRoot -Recurse -File -Filter 'receipt.json' |
+            Where-Object { $_.FullName -notin $existingReceipts })
         if ($installations.Count -ne 1) { throw 'Expected one fresh contained installation receipt.' }
         $installation = Get-Content -LiteralPath $installations[0].FullName -Raw | ConvertFrom-Json
         if (!$installation.passed -or $installation.packageReceiptSha256 -notmatch '^[0-9a-fA-F]{64}$') {

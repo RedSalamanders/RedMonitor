@@ -185,8 +185,9 @@ console test targets. BuildNumber freezes the third PE version field and is reco
 receipt is accepted. The Release failure probe uses the same client condition check as the normal severity scenario.
 
 Explicit Full qualification executes LiveEtw on the selected native host. In Release it then builds a separate
-test-disabled package, runs the contained installer from its extracted ZIP and uploads the fresh installation receipt
-with the diagnostic evidence. The automatic Regression gate keeps its own suite and publication roles.
+test-disabled package, runs the contained installer from its extracted ZIP and uploads the one new installation
+receipt with the diagnostic evidence. The adapter compares receipt paths before and after the install to identify
+the new run. The automatic Regression gate keeps its own suite and publication roles.
 
 ### Production and packaging
 
