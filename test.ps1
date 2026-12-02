@@ -172,6 +172,8 @@ try{
         $scenarios+=@(
             @{name='crash-probe-main';exe='RedMonitor.exe';argument='--crash-probe';crashRoot='main';expectedExit=$crashExit},
             @{name='crash-probe-worker';exe='RedMonitor.exe';argument='--crash-probe-worker';crashRoot='worker';expectedExit=$crashExit},
+            @{name='crash-probe-watcher-allocation';exe='RedMonitor.exe';argument='--crash-probe-watcher-allocation';crashRoot='watcher-allocation';expectedExit=0xE0524D01},
+            @{name='crash-probe-layout-allocation';exe='RedMonitor.exe';argument='--crash-probe-layout-allocation';crashRoot='layout-allocation';expectedExit=0xE0524D01},
             @{name='headless-crash-markers';exe='RedMonitor.exe';argument='--runtime-contract';preserveMarkers=$true})
     }
     if($asanProbe){$scenarios+=@{name='asan-detection';exe='AsanProbe.exe';argument='--detect';expectedAsan=$true}}
@@ -236,7 +238,7 @@ try{
                 }
             }
             if($entry.ContainsKey('preserveMarkers')){
-                $row.passed=$row.passed -and $markerHashes.Count -eq 2
+                $row.passed=$row.passed -and $markerHashes.Count -eq @($scenarios | Where-Object { $_.ContainsKey('crashRoot') }).Count
                 foreach($marker in $markerHashes.Keys){
                     $row.passed=$row.passed -and (Test-Path -LiteralPath $marker -PathType Leaf) -and
                         (Get-FileHash -LiteralPath $marker).Hash -ceq $markerHashes[$marker]

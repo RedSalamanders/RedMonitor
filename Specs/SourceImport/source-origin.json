@@ -387,7 +387,7 @@
       "source": "Common/WindowMessages.h",
       "destination": "support/WindowMessages.h",
       "sha256": "86b993d3cfa577afe41ecbbe333ef220b9b4271a5bb7d5c587fda1734690d497",
-      "disposition": "support snapshot; private to RedMonitor"
+      "disposition": "private RedMonitor header reduced to the three original ColorTextView message IDs"
     },
     {
       "source": "Common/UnicodeClipboard.h",

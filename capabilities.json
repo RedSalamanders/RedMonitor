@@ -7,6 +7,7 @@
     "imported bounded log model",
     "DirectX viewer",
     "legacy ETW schema",
+    "bounded renderer recovery and revocable ETW viewer delivery",
     "Unicode file import/export",
     "independent viewer settings with read-only legacy import and File menu access",
     "header-only producer client API 1",
@@ -20,7 +21,7 @@
   ],
   "pending": [
     "RedSalamander cutover qualification",
-    "independent settings",
+    "private legacy settings closure reduction and consumer settings cutover",
     "native ARM64 runtime",
     "performance and release qualification",
     "remaining platform and plugin-lifecycle qualification",

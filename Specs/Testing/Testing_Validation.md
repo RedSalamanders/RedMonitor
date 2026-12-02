@@ -44,8 +44,16 @@ The production viewer rejects the test switch before accessing user settings.
 Use `RedMonitor.exe --warp --chrome-selftest` on a test-enabled profile to verify the non-activating
 chrome scenario and assert that the log view created a WARP device. The probe uses in-memory
 settings defaults and writes its results under the selected repository evidence directory.
+The focused WARP run checks format/brush failure, rollback of partial device resources, a single draw/present
+retry, and retirement after a persistent failure. Independent paint, frame-attempt and successful-present
+counters verify the retry and quiet terminal state. The paired scrollback fixture measures the ordinary path.
 With `--monitor-scrollback-selftest`, it dispatches the owned viewport's queued paint after navigating to scrollback.
 The results must contain a measured scrollback slice and the required frame metrics before the run passes.
+
+LiveEtw also sends the largest labelled UTF-16 payload through the UTF-8 producer, rejects excess UTF-16 units
+and invalid UTF-8, and records the worker's committed stack high-water at page granularity. Regression runs the
+disabled conversion control, ordered listener shutdown, scoped publication and settings/crash fixtures. The
+contained installer suite invokes the script from the extracted package and verifies rollback and backup rotation.
 
 `test.ps1` also accepts an explicit local SDK Release record and independently retained SHA-256 through
 `-LocalSdkBuildReceipt` and `-LocalSdkBuildSha256`, with `-SkipBuild`. The shared live runtime reader must

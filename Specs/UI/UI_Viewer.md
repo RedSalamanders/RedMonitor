@@ -23,6 +23,17 @@ The viewer uses one device-loss predicate for partial draws, full draws and pres
 `DXGI_ERROR_DEVICE_HUNG` or `DXGI_ERROR_DRIVER_INTERNAL_ERROR`, it discards device-dependent
 resources, resets presentation state and requests a full redraw to rebuild the view.
 
+A failed brush, device setup, draw or present consumes the same one-retry frame budget. An ordinary frame
+failure can retry on the existing device. A known device loss discards it immediately. Failed construction or
+target resize leaves no partial device set. A consecutive failure on the retry suspends rendering and retires
+the caret timer. A viewport size, DPI or display topology change opens a new retry budget. Persistent failure
+leaves no retry paint pending. The view and its document remain available for commands and file export.
+
+A text format is published only after DirectWrite creates and configures it. A format failure keeps the last
+working setting. Failed asynchronous layouts preserve the last accepted slice and the failing request identity.
+Another layout after such a failure requires a fresh request from a view or document change. Allocation failure
+follows the host's fatal policy before publication.
+
 The viewer owns its Direct3D, DXGI, Direct2D and DirectWrite interfaces through
 `wil::com_ptr_nothrow`. COM queries use checked results and follow the viewer's existing recovery paths.
 
@@ -43,5 +54,6 @@ without triggering full-document or virtual-slice fallback layouts during `WM_PA
 ETW batch delivery coalesces `kColorTextViewEtwBatch` window messages so at most one batch notification
 is queued at a time, and paces immediate `UpdateWindow` repaints during sustained batch arrival to at
 most 60 Hz (16 ms) so Win32 input and menu messages are never starved. GUI result payloads use the
-registered token mechanism and are drained at WM_NCDESTROY. Permission denial is visible and recoverable
-without file-view loss.
+registered token mechanism and are drained at WM_NCDESTROY. Each ETW callback holds the bounded inbox by
+ownership. Window teardown revokes its destination under the same lock used for posting. An admitted callback
+can then finish by discarding its record. Permission denial is visible and recoverable without file-view loss.

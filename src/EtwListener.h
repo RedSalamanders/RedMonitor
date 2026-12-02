@@ -59,6 +59,7 @@ public:
 #if defined(ENABLE_TESTS)
     using DebugProcessTraceFunction = ULONG (*)(void* context, TRACEHANDLE traceHandle) noexcept;
     using DebugCloseTraceFunction   = void (*)(void* context, TRACEHANDLE traceHandle) noexcept;
+    using DebugStopSessionFunction  = void (*)(void* context) noexcept;
 
     // The fixture owns the returned worker handle and can wait through a bounded detach.
     [[nodiscard]] bool DebugStartConsumerForTesting(TRACEHANDLE traceHandle,
@@ -66,7 +67,9 @@ public:
                                                     DebugCloseTraceFunction closeTrace,
                                                     std::shared_ptr<void> context,
                                                     DWORD shutdownTimeoutMs,
-                                                    HANDLE* workerHandle);
+                                                    HANDLE* workerHandle,
+                                                    DebugStopSessionFunction stopSession = nullptr,
+                                                    bool failWorkerStart                 = false);
 #endif
 
     // Get last error message (if Start failed)
@@ -99,10 +102,10 @@ private:
 
     using ProcessTraceFunction = ULONG (*)(void* context, TRACEHANDLE traceHandle) noexcept;
     static ULONG ProcessTraceConsumer(void* context, TRACEHANDLE traceHandle) noexcept;
-    void StartConsumerWorker(TRACEHANDLE traceHandle,
-                             const std::shared_ptr<CallbackState>& callbackState,
-                             ProcessTraceFunction processTrace,
-                             void* processTraceContext);
+    [[nodiscard]] bool StartConsumerWorker(TRACEHANDLE traceHandle,
+                                           const std::shared_ptr<CallbackState>& callbackState,
+                                           ProcessTraceFunction processTrace,
+                                           void* processTraceContext);
 
     // Member variables
     std::shared_ptr<CallbackState> _callbackState;
@@ -112,8 +115,10 @@ private:
     std::wstring _lastError;
     ULONG _lastErrorCode = ERROR_SUCCESS;
 #if defined(ENABLE_TESTS)
-    DebugCloseTraceFunction _debugCloseTrace = nullptr;
-    DWORD _shutdownTimeoutMs                 = 5'000u;
+    DebugCloseTraceFunction _debugCloseTrace   = nullptr;
+    DebugStopSessionFunction _debugStopSession = nullptr;
+    bool _debugFailWorkerStart                 = false;
+    DWORD _shutdownTimeoutMs                   = 5'000u;
 #endif
 
 public:

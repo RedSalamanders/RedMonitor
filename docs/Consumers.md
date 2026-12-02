@@ -18,7 +18,8 @@ Install the separately packaged Release viewer by extracting its ZIP and running
 
 The default is LocalAppData/Programs/RedMonitor; -Scope LocalMachine selects ProgramFiles/RedMonitor.
 The installer requires the selected folder's write rights, refuses damaged/test-enabled packages and
-running target viewers, and retains the previous version. It does not install a driver or service.
+running target viewers, and retains the previous version. A successful update retires older, unchanged backups
+made by this installer. Backups with user changes remain available.
 
 The app remains usable with no helper or ETW privileges. --redmonitor explicitly opens an installed
 production viewer. Debug bare startup may queue that launch automatically. Tests/help/probes and Release

@@ -61,25 +61,25 @@ enum class Severity : uint32_t
 
 namespace Detail
 {
-[[nodiscard]] __declspec(noinline) inline ULONG WriteNormalizedEnabled(TraceLoggingHProvider provider,
-                                                                       std::wstring_view application,
-                                                                       Severity severity,
-                                                                       std::wstring_view message,
-                                                                       DWORD processId,
-                                                                       DWORD threadId,
-                                                                       FILETIME timestamp) noexcept
+[[nodiscard]] inline size_t WriteApplicationPrefix(std::wstring_view application, wchar_t* storage) noexcept
 {
-    std::array<wchar_t, kMaxMessageCodeUnits> storage;
-    std::wstring_view payload = message;
-    if (! application.empty())
-    {
-        storage[0] = L'[';
-        std::copy(application.begin(), application.end(), storage.begin() + 1);
-        storage[application.size() + 1] = L']';
-        storage[application.size() + 2] = L' ';
-        std::copy(message.begin(), message.end(), storage.data() + application.size() + 3);
-        payload = {storage.data(), application.size() + 3 + message.size()};
-    }
+    if (application.empty())
+        return 0;
+    storage[0] = L'[';
+    std::copy(application.begin(), application.end(), storage + 1);
+    storage[application.size() + 1] = L']';
+    storage[application.size() + 2] = L' ';
+    return application.size() + 3;
+}
+
+[[nodiscard]] inline ULONG WriteEnabledPacket(TraceLoggingHProvider provider,
+                                              std::wstring_view application,
+                                              Severity severity,
+                                              std::wstring_view payload,
+                                              DWORD processId,
+                                              DWORD threadId,
+                                              FILETIME timestamp) noexcept
+{
     const uint64_t fileTime = (static_cast<uint64_t>(timestamp.dwHighDateTime) << 32u) | timestamp.dwLowDateTime;
     TraceLoggingWrite(provider,
                       "DebugMessage",
@@ -92,6 +92,23 @@ namespace Detail
                       TraceLoggingCountedWideString(payload.data() ? payload.data() : L"", static_cast<USHORT>(payload.size()), "Message"),
                       TraceLoggingCountedWideString(application.data() ? application.data() : L"", static_cast<USHORT>(application.size()), "Application"));
     return ERROR_SUCCESS;
+}
+
+[[nodiscard]] __declspec(noinline) inline ULONG WriteNormalizedEnabled(TraceLoggingHProvider provider,
+                                                                       std::wstring_view application,
+                                                                       Severity severity,
+                                                                       std::wstring_view message,
+                                                                       DWORD processId,
+                                                                       DWORD threadId,
+                                                                       FILETIME timestamp) noexcept
+{
+    if (application.empty())
+        return WriteEnabledPacket(provider, application, severity, message, processId, threadId, timestamp);
+
+    std::array<wchar_t, kMaxMessageCodeUnits> storage;
+    const size_t prefix = WriteApplicationPrefix(application, storage.data());
+    std::copy(message.begin(), message.end(), storage.data() + prefix);
+    return WriteEnabledPacket(provider, application, severity, {storage.data(), prefix + message.size()}, processId, threadId, timestamp);
 }
 } // namespace Detail
 // Reuse an existing module-owned provider and metadata without changing its ABI or registration lifetime.
@@ -224,7 +241,9 @@ public:
     {
         if (FilterBit(severity) == 0 || _label.empty() || _label.size() > 64)
             return ERROR_INVALID_PARAMETER;
-        if (message.size() > kMaxMessageCodeUnits)
+        // A valid UTF-8 message can use up to three bytes per UTF-16 code unit. The
+        // actual event limit is checked by conversion into the remaining UTF-16 space.
+        if (message.size() > (kMaxMessageCodeUnits - _label.size() - 3) * 3)
             return ERROR_BUFFER_OVERFLOW;
         if (! IsEnabled())
             return Status();
@@ -234,14 +253,33 @@ public:
 private:
     [[nodiscard]] __declspec(noinline) ULONG WriteUtf8Enabled(Severity severity, std::string_view message) const noexcept
     {
-        if (message.empty())
-            return Write(severity, {});
-        std::array<wchar_t, kMaxMessageCodeUnits> text;
-        const int count =
-            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message.data(), static_cast<int>(message.size()), text.data(), static_cast<int>(text.size()));
-        if (count == 0)
-            return GetLastError();
-        return Write(severity, {text.data(), static_cast<size_t>(count)});
+        std::array<wchar_t, kMaxMessageCodeUnits> payload;
+        const size_t prefix = Detail::WriteApplicationPrefix(_label, payload.data());
+        int count           = 0;
+        if (! message.empty())
+        {
+            count = MultiByteToWideChar(CP_UTF8,
+                                        MB_ERR_INVALID_CHARS,
+                                        message.data(),
+                                        static_cast<int>(message.size()),
+                                        payload.data() + prefix,
+                                        static_cast<int>(payload.size() - prefix));
+            if (count == 0)
+            {
+                const DWORD error = GetLastError();
+                return error == ERROR_INSUFFICIENT_BUFFER ? ERROR_BUFFER_OVERFLOW : error;
+            }
+        }
+
+        FILETIME timestamp{};
+        GetSystemTimeAsFileTime(&timestamp);
+        return Detail::WriteEnabledPacket(Detail::g_provider,
+                                          _label,
+                                          severity,
+                                          {payload.data(), prefix + static_cast<size_t>(count)},
+                                          GetCurrentProcessId(),
+                                          GetCurrentThreadId(),
+                                          timestamp);
     }
 
     Provider _provider;

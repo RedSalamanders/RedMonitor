@@ -86,6 +86,71 @@ inline void FailNextLocalFileTransactionPublish(HRESULT hr) noexcept
 } // namespace Testing
 #endif
 
+// Hold every ordinary directory in the transaction path without delete sharing.
+// This also keeps same-directory temporary cleanup on the directory that created it.
+[[nodiscard]] inline HRESULT GuardTransactionParent(const std::filesystem::path& target, bool createParents, std::vector<wil::unique_hfile>& guards) noexcept
+{
+    guards.clear();
+    const auto normalized   = target.lexically_normal().make_preferred();
+    const std::wstring path = Common::Paths::ToExtendedWin32Path(normalized.native());
+    using Common::Paths::WindowsPathClass;
+    const auto kind = Common::Paths::ClassifyWindowsPath(path);
+    size_t rootEnd  = 7u; // Extended drive prefix, letter and root separator.
+    if (kind == WindowsPathClass::ExtendedUnc)
+    {
+        const size_t serverEnd = path.find(L'\\', 8u);
+        if (serverEnd == std::wstring::npos || serverEnd == 8u)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+        const size_t shareEnd = path.find(L'\\', serverEnd + 1u);
+        if (shareEnd == std::wstring::npos || shareEnd == serverEnd + 1u)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+        rootEnd = shareEnd + 1u;
+    }
+    else if (kind != WindowsPathClass::ExtendedDriveAbsolute)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    }
+    if (rootEnd >= path.size() || path.back() == L'\\' || path.find(L':', rootEnd) != std::wstring::npos)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+
+    for (size_t end = rootEnd; end != std::wstring::npos; end = path.find(L'\\', end + 1u))
+    {
+        const std::wstring directory = path.substr(0, end);
+        const auto open              = [&]
+        {
+            return CreateFileW(directory.c_str(),
+                               FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr,
+                               OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                               nullptr);
+        };
+        wil::unique_hfile guard(open());
+        if (! guard)
+        {
+            const DWORD error = GetLastError();
+            if (! createParents || end == rootEnd || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND))
+                return HRESULT_FROM_WIN32(error == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : error);
+            if (! CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                return HRESULT_FROM_WIN32(GetLastError());
+            guard.reset(open());
+            if (! guard)
+                return HRESULT_FROM_WIN32(GetLastError());
+        }
+
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (! GetFileInformationByHandleEx(guard.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if ((attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        if ((attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+        guards.push_back(std::move(guard));
+    }
+    return S_OK;
+}
+
 #pragma warning(push)
 #pragma warning(disable : 4625 4626 5026 5027) // WIL member makes the transaction intentionally move-only.
 // Local regular-file output transaction. It exclusively creates a unique sibling,
@@ -103,6 +168,7 @@ public:
         : _file(std::move(other._file)),
           _targetPath(std::move(other._targetPath)),
           _temporaryPath(std::move(other._temporaryPath)),
+          _parents(std::move(other._parents)),
           _policy(other._policy),
           _committed(other._committed)
     {
@@ -118,6 +184,7 @@ public:
             _file          = std::move(other._file);
             _targetPath    = std::move(other._targetPath);
             _temporaryPath = std::move(other._temporaryPath);
+            _parents       = std::move(other._parents);
             _policy        = other._policy;
             _committed     = other._committed;
             other._temporaryPath.clear();
@@ -149,36 +216,22 @@ public:
             return ec ? HRESULT_FROM_WIN32(static_cast<DWORD>(ec.value())) : HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
         }
 
-        const std::filesystem::path parent = normalizedTarget.parent_path();
-        const std::filesystem::path extendedParent(Common::Paths::ToExtendedWin32Path(parent.native()));
         const std::filesystem::path extendedTarget(Common::Paths::ToExtendedWin32Path(normalizedTarget.native()));
-        if (createParentDirectories)
-        {
-            std::filesystem::create_directories(extendedParent, ec);
-            if (ec)
-            {
-                return HRESULT_FROM_WIN32(static_cast<DWORD>(ec.value()));
-            }
-        }
+        std::vector<wil::unique_hfile> parents;
+        const HRESULT parentStatus = GuardTransactionParent(normalizedTarget, createParentDirectories, parents);
+        if (FAILED(parentStatus))
+            return parentStatus;
 
-        const DWORD parentAttributes = GetFileAttributesW(extendedParent.c_str());
-        if (parentAttributes == INVALID_FILE_ATTRIBUTES)
+        const DWORD targetAttributes = GetFileAttributesW(extendedTarget.c_str());
+        if (targetAttributes != INVALID_FILE_ATTRIBUTES)
         {
-            const DWORD error = GetLastError();
-            return HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_PATH_NOT_FOUND : error);
-        }
-        if ((parentAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u)
-        {
-            return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
-        }
-
-        if (policy == ExistingTargetPolicy::FailIfExists)
-        {
-            const DWORD targetAttributes = GetFileAttributesW(extendedTarget.c_str());
-            if (targetAttributes != INVALID_FILE_ATTRIBUTES)
-            {
+            if ((targetAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+                return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+            if (policy == ExistingTargetPolicy::FailIfExists)
                 return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
-            }
+        }
+        else
+        {
             const DWORD error = GetLastError();
             if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
             {
@@ -204,6 +257,7 @@ public:
         out._file          = std::move(file);
         out._targetPath    = extendedTarget;
         out._temporaryPath = std::filesystem::path(std::move(temporaryPath));
+        out._parents       = std::move(parents);
         out._policy        = policy;
         out._committed     = false;
         return S_OK;
@@ -385,6 +439,7 @@ public:
         }
         _temporaryPath.clear();
         _targetPath.clear();
+        _parents.clear();
         _committed = false;
     }
 
@@ -392,6 +447,7 @@ private:
     wil::unique_hfile _file;
     std::filesystem::path _targetPath;
     std::filesystem::path _temporaryPath;
+    std::vector<wil::unique_hfile> _parents;
     ExistingTargetPolicy _policy = ExistingTargetPolicy::FailIfExists;
     bool _committed              = false;
 };

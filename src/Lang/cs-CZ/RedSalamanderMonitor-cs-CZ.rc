@@ -101,7 +101,6 @@ END
 STRINGTABLE
 BEGIN
     IDS_APP_TITLE           "RedMonitor"
-    IDS_NOT_RUNNING         "RedSalamander Bug Reporter (RedSalamanderMonitor.exe) není spuštěn. RedSalamander nezvládne potenciální pády. Restartujte prosím RedSalamander."
     IDS_CAPTION_ERROR "Chyba"
     IDS_CAPTION_OPEN "Otevřít"
     IDS_MSG_OPEN_SETTINGS_FAILED_FMT "Soubor nastavení se nepodařilo otevřít.\r\n\r\n{0}\r\n\r\nChyba systému Windows 0x{1:08X}."

@@ -88,4 +88,25 @@ inline std::filesystem::path AcquireTestDirectory(const TestDirectoryOptions& op
     }
     return destination;
 }
+
+[[nodiscard]] inline bool CreateFixtureSymbolicLink(
+    const std::filesystem::path& run, const std::filesystem::path& link, const std::filesystem::path& target, DWORD flags, std::error_code& error) noexcept
+{
+    using namespace Common::Testing;
+    if (! IsSameOrDescendantTestSandboxPath(link, run) || ! IsSameOrDescendantTestSandboxPath(target, run) || TestSandboxPathEquals(link, run) ||
+        TestSandboxPathEquals(target, run))
+    {
+        error = std::make_error_code(std::errc::permission_denied);
+        return false;
+    }
+    if (! IsAuthorizedLocalTestSandboxPath(link, error) || ! IsAuthorizedLocalTestSandboxPath(target, error))
+        return CreateSandboxedSymbolicLink(link, target, flags, error);
+
+    if (! CreateSymbolicLinkW(link.c_str(), target.c_str(), flags))
+    {
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    return true;
+}
 } // namespace RedSalamander::TestSupport

@@ -227,8 +227,11 @@ Source-built packages stage Unicode and WHATWG under `DxUi-licenses/`. SDK build
 The package manifest verifies every staged notice after clean extraction.
 The installer validates every manifest entry and production metadata before atomic directory
 replacement in a standard per-user or machine folder. Running installations block replacement;
-no process is killed. Previous installations remain recoverable. Harness installation is confined
-below source .build and never modifies real standard locations.
+no process is killed. It verifies the installed receipt and retains the immediately preceding installation.
+An unsuccessful replacement restores the prior directory when the destination is vacant. On success it retires
+older backups only when the ownership record, exact receipt and complete unmodified file set match. Unmarked,
+changed and reparse backups stay available. The packaged script locates the package beside itself. Its contained
+test mode requires an identified RedMonitor checkout and a destination below that checkout's `.build`.
 
 ## Viewer test hooks
 

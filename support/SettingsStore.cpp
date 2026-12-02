@@ -386,7 +386,8 @@ HRESULT ReadFileBytes(const std::filesystem::path& path,
                       std::string& out,
                       std::optional<Common::Settings::SettingsFileStamp>* sourceStamp = nullptr,
                       wil::unique_hfile* sourceFile                                   = nullptr,
-                      bool* sourceExists                                              = nullptr) noexcept
+                      bool* sourceExists                                              = nullptr,
+                      bool ordinaryFile                                               = false) noexcept
 {
     out.clear();
     if (sourceStamp)
@@ -408,8 +409,13 @@ HRESULT ReadFileBytes(const std::filesystem::path& path,
     // spurious load failures. Recovery acquires a separate delete-capable handle and
     // proves that it names this retained read handle's exact file identity.
     constexpr DWORD desiredAccess = GENERIC_READ;
-    wil::unique_hfile file(CreateFileW(
-        extendedPath.c_str(), desiredAccess, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    wil::unique_hfile file(CreateFileW(extendedPath.c_str(),
+                                       desiredAccess,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr,
+                                       OPEN_EXISTING,
+                                       ordinaryFile ? FILE_FLAG_OPEN_REPARSE_POINT : FILE_ATTRIBUTE_NORMAL,
+                                       nullptr));
     if (! file)
     {
         const DWORD openError = GetLastError();
@@ -426,6 +432,14 @@ HRESULT ReadFileBytes(const std::filesystem::path& path,
     if (sourceExists)
     {
         *sourceExists = true;
+    }
+    if (ordinaryFile)
+    {
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (! GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if ((attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     }
     const auto preserveSourceFile = wil::scope_exit([&]() noexcept
     {
@@ -501,6 +515,8 @@ HRESULT ReadFileBytes(const std::filesystem::path& path,
     {
         return HRESULT_FROM_WIN32(GetLastError());
     }
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 
     ULARGE_INTEGER lastWrite{};
     lastWrite.LowPart  = info.ftLastWriteTime.dwLowDateTime;
@@ -555,16 +571,21 @@ public:
         const std::wstring extendedLockPath = Common::Paths::ToExtendedWin32Path(lockPath.native());
         wil::unique_hfile file(CreateFileW(extendedLockPath.c_str(),
                                            GENERIC_READ | GENERIC_WRITE,
-                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE,
                                            nullptr,
                                            OPEN_ALWAYS,
-                                           FILE_ATTRIBUTE_HIDDEN,
+                                           FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
                                            nullptr));
         if (! file)
         {
             const DWORD error = GetLastError();
             return HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_OPEN_FAILED : error);
         }
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (! GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if ((attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 
         OVERLAPPED overlapped{};
         constexpr ULONGLONG kTimeoutMs = 5000u;
@@ -604,7 +625,7 @@ private:
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr,
                                        OPEN_EXISTING,
-                                       FILE_ATTRIBUTE_NORMAL,
+                                       FILE_FLAG_OPEN_REPARSE_POINT,
                                        nullptr));
     if (! file)
     {
@@ -824,8 +845,13 @@ HRESULT WriteFileBytesAtomic(const std::filesystem::path& path,
             if (accepted.fileIndexHigh == 0 && accepted.fileIndexLow == 0)
                 return kVersionConflict;
             const auto native = Common::Paths::ToExtendedWin32Path(path.native());
-            guard.reset(CreateFileW(
-                native.c_str(), FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            guard.reset(CreateFileW(native.c_str(),
+                                    FILE_READ_ATTRIBUTES | DELETE,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                    nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_OPEN_REPARSE_POINT,
+                                    nullptr));
             if (! guard)
                 return kVersionConflict;
             Common::Settings::SettingsFileStamp guarded;
@@ -5796,7 +5822,7 @@ enum class SettingsProfile
 };
 
 constexpr std::array<std::string_view, 6> kMonitorTopLevelMembers{"$schema", "schemaVersion", "windows", "theme", "monitor", "ui"};
-constexpr std::array<std::string_view, 1> kMonitorWindowMembers{"MonitorWindow"};
+constexpr std::wstring_view kMonitorPlacementId{L"MonitorWindow"};
 constexpr auto kLegacyMainProfiles = std::to_array<std::wstring_view>({
 #ifdef _DEBUG
     L"RedSalamander-debug.settings.json",
@@ -5821,7 +5847,7 @@ constexpr auto kLegacyMainProfiles = std::to_array<std::wstring_view>({
                                                                                                             : SettingsProfile::MonitorImport;
 }
 
-[[nodiscard]] HRESULT ResolveSettingsLoadPath(std::wstring_view appId, std::filesystem::path& outPath, bool allowMonitorImport = true) noexcept
+[[nodiscard]] HRESULT ResolveSettingsLoadPath(std::wstring_view appId, std::filesystem::path& outPath) noexcept
 {
     outPath = GetSettingsPath(appId);
     if (outPath.empty())
@@ -5840,50 +5866,6 @@ constexpr auto kLegacyMainProfiles = std::to_array<std::wstring_view>({
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
         {
             return HRESULT_FROM_WIN32(error);
-        }
-        if (! allowMonitorImport)
-        {
-            return S_FALSE;
-        }
-
-        const auto legacyDirectory = GetSettingsDirectoryPath();
-#ifdef _DEBUG
-        const auto releaseProfile = outPath.parent_path() / GetLegacySettingsFileName(appId);
-        if (! legacyDirectory.empty())
-        {
-            const auto legacyDebug = legacyDirectory / L"RedSalamanderMonitor-debug.settings.json";
-            if (IsSettingsFilePresent(legacyDebug))
-            {
-                outPath = legacyDebug;
-                return S_OK;
-            }
-        }
-        if (IsSettingsFilePresent(releaseProfile))
-        {
-            outPath = releaseProfile;
-            return S_OK;
-        }
-#endif
-        if (! legacyDirectory.empty())
-        {
-            for (const auto* file : {L"RedSalamanderMonitor-7.0.settings.json", L"RedSalamanderMonitor.settings.json"})
-            {
-                const auto legacy = legacyDirectory / file;
-                if (IsSettingsFilePresent(legacy))
-                {
-                    outPath = legacy;
-                    return S_OK;
-                }
-            }
-            for (const auto file : kLegacyMainProfiles)
-            {
-                const auto legacy = legacyDirectory / file;
-                if (IsSettingsFilePresent(legacy))
-                {
-                    outPath = legacy;
-                    return S_OK;
-                }
-            }
         }
         return S_FALSE;
     }
@@ -6097,11 +6079,22 @@ void RecordSectionRecovery(SettingsLoadRecoveryInfo* recovery, SettingsLoadRecov
                                                    SettingsLoadRecoveryInfo* recovery,
                                                    SettingsProfile profile) noexcept
 {
+    const bool ordinaryPath = profile != SettingsProfile::General;
+    std::vector<wil::unique_hfile> parents;
+    if (ordinaryPath)
+    {
+        const HRESULT guarded = Common::Files::GuardTransactionParent(path, false, parents);
+        if (FAILED(guarded))
+        {
+            return RecoverSettingsLoadFailure(
+                path, out, SettingsLoadRecoveryReason::ReadFailed, guarded, false, fallbackToDefaults, recovery, {}, nullptr, true);
+        }
+    }
     std::string bytes;
     std::optional<SettingsFileStamp> sourceStamp;
     wil::unique_hfile sourceFile;
     bool sourceExists    = false;
-    const HRESULT readHr = ReadFileBytes(path, bytes, &sourceStamp, std::addressof(sourceFile), &sourceExists);
+    const HRESULT readHr = ReadFileBytes(path, bytes, &sourceStamp, std::addressof(sourceFile), &sourceExists, ordinaryPath);
     if (FAILED(readHr))
     {
         return RecoverSettingsLoadFailure(
@@ -6351,7 +6344,7 @@ void RecordSectionRecovery(SettingsLoadRecoveryInfo* recovery, SettingsLoadRecov
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                         nullptr,
                                         OPEN_EXISTING,
-                                        FILE_ATTRIBUTE_NORMAL,
+                                        FILE_FLAG_OPEN_REPARSE_POINT,
                                         nullptr));
     if (! file)
     {
@@ -6388,6 +6381,47 @@ void PrepareLoadedSettingsForSaveTarget(std::wstring_view appId, const std::file
     // separate source file.
     settings.persistence.expectedFileStamp.reset();
     settings.persistence.savePermission = SettingsSavePermission::Automatic;
+}
+
+[[nodiscard]] HRESULT ImportFirstUsableMonitorProfile(const std::filesystem::path& canonical, Settings& out, SettingsLoadRecoveryInfo* recovery) noexcept
+{
+    std::vector<std::pair<std::filesystem::path, SettingsProfile>> candidates;
+    const auto legacyDirectory = GetSettingsDirectoryPath();
+#ifdef _DEBUG
+    if (! legacyDirectory.empty())
+        candidates.emplace_back(legacyDirectory / L"RedSalamanderMonitor-debug.settings.json", SettingsProfile::MonitorImport);
+    candidates.emplace_back(canonical.parent_path() / GetLegacySettingsFileName(kMonitorSettingsAppId), SettingsProfile::MonitorImport);
+#else
+    static_cast<void>(canonical);
+#endif
+    if (! legacyDirectory.empty())
+    {
+        for (const auto* name : {L"RedSalamanderMonitor-7.0.settings.json", L"RedSalamanderMonitor.settings.json"})
+            candidates.emplace_back(legacyDirectory / name, SettingsProfile::MonitorImport);
+        for (const auto name : kLegacyMainProfiles)
+            candidates.emplace_back(legacyDirectory / name, SettingsProfile::EmbeddedMonitorImport);
+    }
+
+    for (const auto& [path, profile] : candidates)
+    {
+        if (! IsSettingsFilePresent(path))
+            continue;
+
+        Settings imported;
+        SettingsLoadRecoveryInfo evidence;
+        if (LoadSettingsFromResolvedPath(path, imported, false, false, recovery ? &evidence : nullptr, profile) != S_OK)
+            continue;
+
+        PrepareLoadedSettingsForSaveTarget(kMonitorSettingsAppId, path, imported);
+        out = std::move(imported);
+        if (recovery)
+        {
+            evidence.settingsPath = path;
+            *recovery             = std::move(evidence);
+        }
+        return S_OK;
+    }
+    return S_FALSE;
 }
 } // namespace
 
@@ -6441,21 +6475,25 @@ HRESULT LoadSettingsWithRecoveryInfo(std::wstring_view appId, Settings& out, Set
     out = Settings{};
 
     std::filesystem::path path;
-    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path);
-    if (resolveHr != S_OK)
+    const auto recordUnavailable = [&](HRESULT result)
     {
+        if (result == S_FALSE && appId == kMonitorSettingsAppId && ImportFirstUsableMonitorProfile(path, out, recovery) == S_OK)
+            return S_OK;
         if (recovery)
         {
-            recovery->hr           = resolveHr;
+            recovery->hr           = result;
             recovery->settingsPath = path;
-            if (resolveHr == S_FALSE)
+            if (result == S_FALSE)
             {
                 recovery->reason       = SettingsLoadRecoveryReason::SettingsFileMissing;
                 recovery->usedDefaults = true;
             }
         }
-        return resolveHr;
-    }
+        return result;
+    };
+    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path);
+    if (resolveHr != S_OK)
+        return recordUnavailable(resolveHr);
 
     const auto loadResolved = [&out, appId, recovery](const std::filesystem::path& resolved)
     {
@@ -6474,19 +6512,7 @@ HRESULT LoadSettingsWithRecoveryInfo(std::wstring_view appId, Settings& out, Set
         path.clear();
         const HRESULT retryResolveHr = ResolveSettingsLoadPath(appId, path);
         if (retryResolveHr != S_OK)
-        {
-            if (recovery)
-            {
-                recovery->hr           = retryResolveHr;
-                recovery->settingsPath = path;
-                if (retryResolveHr == S_FALSE)
-                {
-                    recovery->reason       = SettingsLoadRecoveryReason::SettingsFileMissing;
-                    recovery->usedDefaults = true;
-                }
-            }
-            return retryResolveHr;
-        }
+            return recordUnavailable(retryResolveHr);
         loadHr = loadResolved(path);
     }
     if (SUCCEEDED(loadHr))
@@ -6501,7 +6527,7 @@ HRESULT TryLoadSettingsNoRecovery(std::wstring_view appId, Settings& out) noexce
     out = Settings{};
 
     std::filesystem::path path;
-    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path, false);
+    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path);
     if (resolveHr != S_OK)
     {
         return resolveHr;
@@ -6524,7 +6550,7 @@ HRESULT TryGetSettingsFileStamp(std::wstring_view appId, SettingsFileStamp& out)
     }
 
     std::filesystem::path path;
-    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path, false);
+    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path);
     if (resolveHr != S_OK)
     {
         out = SettingsFileStamp{};
@@ -6534,13 +6560,52 @@ HRESULT TryGetSettingsFileStamp(std::wstring_view appId, SettingsFileStamp& out)
     return TryGetSettingsFileStampForPath(path, out);
 }
 
+HRESULT TryGetSettingsFileStampAt(const std::filesystem::path& path, SettingsFileStamp& out) noexcept
+{
+    return TryGetSettingsFileStampForPath(path, out);
+}
+
+HRESULT MaterializeMonitorSettingsFile(Settings& snapshot, std::filesystem::path& path, bool& created) noexcept
+{
+    created = false;
+    path    = GetSettingsPath(kMonitorSettingsAppId);
+    if (path.empty())
+        return E_FAIL;
+
+    const auto observe = [&path]() noexcept
+    {
+        std::vector<wil::unique_hfile> parents;
+        const HRESULT guarded = Common::Files::GuardTransactionParent(path, false, parents);
+        if (guarded == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+            return S_FALSE;
+        if (FAILED(guarded))
+            return guarded;
+        SettingsFileStamp stamp;
+        return TryGetSettingsFileStampForPath(path, stamp);
+    };
+    const HRESULT observed = observe();
+    if (observed != S_FALSE)
+        return observed;
+
+    snapshot.persistence.expectedFileStamp.reset();
+    snapshot.persistence.savePermission = SettingsSavePermission::Automatic;
+    const HRESULT saved                 = SaveSettings(kMonitorSettingsAppId, snapshot);
+    if (saved == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH))
+    {
+        const HRESULT winner = observe();
+        return winner == S_FALSE ? saved : winner;
+    }
+    created = saved == S_OK;
+    return saved;
+}
+
 HRESULT BackupSettingsForExplicitReplacement(std::wstring_view appId,
                                              const std::optional<SettingsFileStamp>& expectedStamp,
                                              std::filesystem::path& backupPath) noexcept
 {
     backupPath.clear();
     std::filesystem::path path;
-    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path, false);
+    const HRESULT resolveHr = ResolveSettingsLoadPath(appId, path);
     if (resolveHr != S_OK)
     {
         if (resolveHr == S_FALSE && expectedStamp.has_value())
@@ -6628,23 +6693,6 @@ namespace
 }
 } // namespace
 
-template <size_t Count> void RetainSettingsMembers(yyjson_mut_val* object, const std::array<std::string_view, Count>& members) noexcept
-{
-    if (! yyjson_mut_is_obj(object))
-    {
-        return;
-    }
-    auto iter = yyjson_mut_obj_iter_with(object);
-    while (const auto* key = yyjson_mut_obj_iter_next(&iter))
-    {
-        const std::string_view name(yyjson_mut_get_str(key), yyjson_mut_get_len(key));
-        if (std::ranges::find(members, name) == members.end())
-        {
-            static_cast<void>(yyjson_mut_obj_iter_remove(&iter));
-        }
-    }
-}
-
 HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool writeBaseSchema, SettingsFileStamp* writtenStamp = nullptr) noexcept
 {
     if (settings.persistence.savePermission != SettingsSavePermission::Automatic)
@@ -6652,7 +6700,8 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     }
 
-    if (appId != kMonitorSettingsAppId && settings.connections)
+    const bool viewerProfile = appId == kMonitorSettingsAppId;
+    if (! viewerProfile && settings.connections)
     {
         const HRESULT connectionIdsHr = ValidateConnectionProfileIds(settings.connections.value());
         if (FAILED(connectionIdsHr))
@@ -6699,7 +6748,8 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         windowIds.reserve(settings.windows.size());
         for (const auto& [id, _] : settings.windows)
         {
-            windowIds.push_back(id);
+            if (! viewerProfile || id == kMonitorPlacementId)
+                windowIds.push_back(id);
         }
         std::sort(windowIds.begin(), windowIds.end());
 
@@ -6909,6 +6959,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
+    if (! viewerProfile)
     {
         const PluginsSettings defaults{};
 
@@ -7050,7 +7101,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (! HasOpaqueTopLevelMember(settings, "fileActions"))
+    if (! viewerProfile && ! HasOpaqueTopLevelMember(settings, "fileActions"))
     {
         if (const HRESULT hr = AddFileActionsObjectMember(doc, root, settings.fileActions); FAILED(hr))
         {
@@ -7058,7 +7109,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (! HasOpaqueTopLevelMember(settings, "userMenu"))
+    if (! viewerProfile && ! HasOpaqueTopLevelMember(settings, "userMenu"))
     {
         if (const HRESULT hr = AddUserMenuObjectMember(doc, root, settings.userMenu); FAILED(hr))
         {
@@ -7066,7 +7117,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.makeFileList.has_value())
+    if (! viewerProfile && settings.makeFileList.has_value())
     {
         if (const HRESULT hr = AddMakeFileListObjectMember(doc, root, settings.makeFileList.value()); FAILED(hr))
         {
@@ -7074,6 +7125,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
+    if (! viewerProfile)
     {
         const ExtensionsSettings defaults{};
         const bool writeFileSystems = (settings.extensions.openWithFileSystemByExtension != defaults.openWithFileSystemByExtension);
@@ -7154,7 +7206,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.shortcuts && ! HasOpaqueTopLevelMember(settings, "shortcuts"))
+    if (! viewerProfile && settings.shortcuts && ! HasOpaqueTopLevelMember(settings, "shortcuts"))
     {
         yyjson_mut_val* shortcuts = yyjson_mut_obj(doc);
         if (! shortcuts)
@@ -7349,7 +7401,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.terminal && settings.terminal->floatingWindow.has_value() && ! HasOpaqueTopLevelMember(settings, "terminal"))
+    if (! viewerProfile && settings.terminal && settings.terminal->floatingWindow.has_value() && ! HasOpaqueTopLevelMember(settings, "terminal"))
     {
         const FloatingTerminalWindowSettings& savedWindow = settings.terminal->floatingWindow.value();
         std::unordered_set<std::wstring> tabIds;
@@ -7421,7 +7473,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.mainMenu)
+    if (! viewerProfile && settings.mainMenu)
     {
         const MainMenuState defaults{};
         const bool writeMenuBarVisible     = (settings.mainMenu->menuBarVisible != defaults.menuBarVisible);
@@ -7446,7 +7498,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.startup)
+    if (! viewerProfile && settings.startup)
     {
         const StartupSettings defaults{};
         const bool writeShowSplash = (settings.startup->showSplash != defaults.showSplash);
@@ -7500,7 +7552,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.mouse)
+    if (! viewerProfile && settings.mouse)
     {
         const MouseSettings defaults{};
         const bool writeFocusFollowsPointer = settings.mouse->focusFollowsPointer != defaults.focusFollowsPointer;
@@ -7525,7 +7577,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.cache)
+    if (! viewerProfile && settings.cache)
     {
         const DirectoryInfoCacheSettings& directoryInfoSettings = settings.cache->directoryInfo;
 
@@ -7602,7 +7654,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.folders && ! settings.folders->items.empty())
+    if (! viewerProfile && settings.folders && ! settings.folders->items.empty())
     {
         const FoldersSettings defaults{};
 
@@ -8010,7 +8062,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.connections)
+    if (! viewerProfile && settings.connections)
     {
         const Common::Settings::ConnectionsSettings defaults;
         const auto isQuickConnect = [&](const Common::Settings::ConnectionProfile& profile) noexcept
@@ -8242,7 +8294,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.fileOperations)
+    if (! viewerProfile && settings.fileOperations)
     {
         const Common::Settings::FileOperationsSettings defaults{};
         const bool wroteFileOperations = HasNonDefaultFileOperationsSettings(settings.fileOperations.value());
@@ -8394,7 +8446,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.compareDirectories)
+    if (! viewerProfile && settings.compareDirectories)
     {
         const Common::Settings::CompareDirectoriesSettings defaults{};
         const auto& compare     = settings.compareDirectories.value();
@@ -8482,7 +8534,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.hotPaths)
+    if (! viewerProfile && settings.hotPaths)
     {
         const auto& hp = settings.hotPaths.value();
 
@@ -8553,7 +8605,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.selectionMasks)
+    if (! viewerProfile && settings.selectionMasks)
     {
         const auto& masks = settings.selectionMasks.value();
 
@@ -8621,7 +8673,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.search)
+    if (! viewerProfile && settings.search)
     {
         Common::Settings::SearchDialogSettings search = settings.search.value();
         SanitizeSearchDialogSettings(search);
@@ -8766,7 +8818,7 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
         }
     }
 
-    if (settings.batchRename)
+    if (! viewerProfile && settings.batchRename)
     {
         Common::Settings::BatchRenameSettings batchRename = settings.batchRename.value();
         SanitizeBatchRenameSettings(batchRename);
@@ -8908,12 +8960,6 @@ HRESULT SaveSettingsImpl(std::wstring_view appId, Settings& settings, bool write
                 yyjson_mut_obj_add_val(doc, batchRenameObj, "previewGridLayout", layoutArr);
             }
         }
-    }
-
-    if (appId == kMonitorSettingsAppId)
-    {
-        RetainSettingsMembers(root, kMonitorTopLevelMembers);
-        RetainSettingsMembers(yyjson_mut_obj_get(root, "windows"), kMonitorWindowMembers);
     }
 
     if (const HRESULT opaqueHr = AppendOpaqueTopLevelMembers(doc, root, settings); FAILED(opaqueHr))

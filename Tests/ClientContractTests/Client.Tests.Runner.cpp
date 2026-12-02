@@ -86,6 +86,8 @@ int wmain(int argc, wchar_t** argv)
     const wchar_t sentinel = L'x';
     if (application.Write(RedMonitor::Severity::Info, {&sentinel, RedMonitor::kMaxMessageCodeUnits}) != ERROR_BUFFER_OVERFLOW)
         return 7;
+    if (! application.IsEnabled() && application.WriteUtf8(RedMonitor::Severity::Warning, "\xc0\x80") != ERROR_SUCCESS)
+        return 7;
     if (! RedMonitor::IsViewerCommand(L" \t--redmonitor \r\n") || RedMonitor::IsViewerCommand(L"--redmonitor other") || RedMonitor::IsViewerCommand(L"") ||
         ! RedMonitor::IsOrdinaryStartup(L" \t\r\n") || RedMonitor::IsOrdinaryStartup(L"--help") || RedMonitor::IsProductionViewer(L""))
         return 8;

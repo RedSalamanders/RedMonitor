@@ -44,7 +44,16 @@ struct MonitorFileExportResult
     HRESULT hr            = E_FAIL;
     uint64_t bytesWritten = 0u;
     size_t lineCount      = 0u;
+    bool cancelled        = false;
 };
+
+#if defined(ENABLE_TESTS)
+namespace Testing
+{
+using AfterExportCommit = void (*)(void*) noexcept;
+void AfterNextExportCommitForTest(AfterExportCommit callback, void* context) noexcept;
+} // namespace Testing
+#endif
 
 using MonitorFileExportProgress = std::function<void(uint64_t bytesWritten, size_t completedLines)>;
 

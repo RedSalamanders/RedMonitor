@@ -248,7 +248,6 @@ IDB_TOOLBAR_PNG         PNG                     "res\\toolbar.png"
 STRINGTABLE
 BEGIN
     IDS_APP_TITLE           "RedMonitor"
-    IDS_NOT_RUNNING         "RedSalamander Bug Reporter (RedSalamanderMonitor.exe) is not running. RedSalamander will not be able to handle potential crashes. Please restart RedSalamander."
     IDS_CAPTION_ERROR "Error"
     IDS_CAPTION_OPEN "Open"
     IDS_MSG_OPEN_SETTINGS_FAILED_FMT "Could not open the settings file.\r\n\r\n{0}\r\n\r\nWindows reported error 0x{1:08X}."

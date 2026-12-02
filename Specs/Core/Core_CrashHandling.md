@@ -8,11 +8,14 @@ RedMonitor writes local minidumps for fatal viewer failures. The producer SDK st
 - The top-level Win32 filter, unhandled worker faults, termination, invalid parameters, pure virtual calls and SIGABRT use one report writer. Prepare the completion event, stack reserve and system DbgHelp entry point while startup is healthy. The writer uses fixed storage, creates at most one dump per process failure, and does no application recovery or UI on the fault path. The process exits with the fatal status.
 - A complete flushed "RedMonitor-report-*.dmp" is followed by an atomically published UTF-16 leaf name in "pending.txt". A failed report leaves any earlier pending notice intact. Reports and notices stay local.
 - Help, distribution contract checks, hidden self-tests and performance captures skip the user crash store. Test builds admit the isolated "--crash-probe" and "--crash-probe-worker" commands through the owned harness. Production builds reject both commands.
+- Owned listener, settings and file workers reserve the same emergency stack on entry. Test-enabled builds admit isolated viewer layout and settings watcher allocation probes through the owned harness.
 
 ## Restart
 
 The next ordinary launch of the viewer claims the pending notice after its main window starts. It shows a localized prompt with the report path once. On a healthy interactive start, retain the newest ten RedMonitor reports by write time and preserve legacy reports and unrelated files. RedMonitor currently creates no sidecars.
 
+Startup guards the exact marker identity through read and retirement. A claimed unreadable or malformed marker is retired without touching its report. An inaccessible or locked marker stays in place for a later attempt. A notice requires a named ordinary report with the minidump signature.
+
 ## Validation
 
-Run [the unattended regression](../Testing/Testing_Validation.md) with test-enabled binaries. The crash cases check both child exit statuses, one minidump with the MDMP signature and its matching marker per fault, overlapping worker faults, and marker preservation during --runtime-contract. The console store case covers zero, ten and eleven reports, legacy evidence, and the one-time notice claim. The visible prompt is a separate interactive validation.
+Run [the unattended regression](../Testing/Testing_Validation.md) with test-enabled binaries. The crash cases check each child exit status, one minidump with the MDMP signature and its matching marker per fault, the worker's actual stack reserve, overlapping faults, and marker preservation during --runtime-contract. The console store case covers retention, malformed and unreadable markers, an exact report notice, and a competing marker publisher. The visible prompt is a separate interactive validation.

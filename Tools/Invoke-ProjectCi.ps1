@@ -88,16 +88,35 @@ if ($Phase -eq 'Production') {
 if ($Platform -eq 'x64') {
     Run 'Tests/Tooling.Tests.ps1'
 }
-Run 'test.ps1' ($profile + @('-SkipBuild','-SkipTooling'))
+$manualFull = $Phase -eq 'Qualification' -and $QualificationScope -ceq 'Full'
+$testArguments = $profile + @('-SkipBuild','-SkipTooling')
+if ($manualFull) { $testArguments += '-IncludeLiveEtw' }
+Run 'test.ps1' $testArguments
 $probe = Invoke-CiAssertionProbe -Context $context -Executable ".build/$Platform/$Configuration/ClientContractTests.exe" -ExpectedExitCode 21
-if ($Phase -eq 'Qualification') { Write-Host 'Explicit native qualification finished.'; return }
+if ($Phase -eq 'Qualification') {
+    if ($manualFull -and $Configuration -ceq 'Release') {
+        Run 'build.ps1' ($profile + @('-BuildNumber',$number,'-ProductionOnly','-ViewerTests','false'))
+        $installationStarted = [DateTime]::UtcNow
+        Run 'test.ps1' ($profile + @('-SkipBuild','-Suites','ContainedInstallation'))
+        $installations = @(Get-ChildItem -LiteralPath (Join-Path $root '.build/installation-tests') -Recurse -File -Filter 'receipt.json' |
+            Where-Object LastWriteTimeUtc -ge $installationStarted)
+        if ($installations.Count -ne 1) { throw 'Expected one fresh contained installation receipt.' }
+        $installation = Get-Content -LiteralPath $installations[0].FullName -Raw | ConvertFrom-Json
+        if (!$installation.passed -or $installation.packageReceiptSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'The contained installation receipt did not establish acceptance.'
+        }
+        Copy-Item -LiteralPath $installations[0].FullName -Destination (Join-Path $evidenceDirectory "contained-installation-$Platform.json")
+    }
+    Write-Host 'Explicit native qualification finished.'
+    return
+}
 $receipts = @(Get-ChildItem $evidenceDirectory -Recurse -Filter 'receipt.json' -File | Where-Object LastWriteTimeUtc -ge $started)
 if ($receipts.Count -ne 1) { throw 'Expected one fresh scenario receipt.' }
 $receipt = Get-Content $receipts[0].FullName -Raw | ConvertFrom-Json -AsHashtable
 $requiredScenarios = @(
     'diagnostics-gate', 'scrollbar-model', 'document-model', 'local-crash-store',
     'client-contract', 'settings-contract', 'settings-watcher', 'settings-cold-recovery', 'installed-production-metadata',
-    'crash-probe-main', 'crash-probe-worker', 'headless-crash-markers',
+    'crash-probe-main', 'crash-probe-worker', 'crash-probe-watcher-allocation', 'crash-probe-layout-allocation', 'headless-crash-markers',
     'failure-report-monitor', 'failure-report-client', 'failure-report-settings', 'failure-report-transport',
     'failure-report-viewer'
 )

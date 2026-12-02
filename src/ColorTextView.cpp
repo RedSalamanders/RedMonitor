@@ -180,16 +180,11 @@ static void SetScrollInfoIfChanged(HWND hwnd, int bar, SCROLLINFO& desired) noex
 }
 
 // ===== Public =====
-ColorTextView::ColorTextView()
-{
-    // wil::critical_section (_etwQueueCS) initializes automatically via RAII
-}
+ColorTextView::ColorTextView() = default;
 
 ColorTextView::~ColorTextView()
 {
-    // Clear atomic HWND first so ETW worker thread stops posting messages
-    _hWndAtomic.store(nullptr, std::memory_order_release);
-    // wil::critical_section (_etwQueueCS) cleans up automatically via RAII
+    RevokeEtwDelivery();
 }
 
 ATOM ColorTextView::RegisterWndClass(HINSTANCE hinst)
@@ -215,7 +210,11 @@ HWND ColorTextView::Create(HWND parent, int x, int y, int w, int h, bool forceWa
     // Add scrollbar styles
     _hWnd = CreateWindowEx(
         0, L"ColorTextView", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | WS_HSCROLL, x, y, w, h, parent, nullptr, hinst, this);
-    _hWndAtomic.store(_hWnd, std::memory_order_release);
+    if (_hWnd)
+    {
+        _etwDelivery = std::make_shared<RedSalamanderMonitor::MonitorEtwDelivery>(_hWnd);
+        _etwDelivery->SetLimit(_maxQueuedEvents);
+    }
     return _hWnd;
 }
 
@@ -462,23 +461,47 @@ size_t ColorTextView::GetVisibleLineCount() const
 
 void ColorTextView::SetFont(const wchar_t* family, float sizeDips)
 {
-    // Minimal: recreate formats
-    if (! _dwriteFactory)
-        CreateDeviceIndependentResources();
-    _textFormat.reset();
-    _dwriteFactory->CreateTextFormat(family ? family : L"Segoe UI",
-                                     nullptr,
-                                     DWRITE_FONT_WEIGHT_NORMAL,
-                                     DWRITE_FONT_STYLE_NORMAL,
-                                     DWRITE_FONT_STRETCH_NORMAL,
-                                     sizeDips > 2 ? sizeDips : 16.f,
-                                     L"en-us",
-                                     _textFormat.addressof());
-    _textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    _textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    // Ensure uniform line spacing so line height is predictable
-    _fontSize = sizeDips > 2 ? sizeDips : 12.f;
-    _textFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, _fontSize + _linePaddingTop + _linePaddingBottom, _fontSize * 0.8f + _linePaddingTop);
+    if (const HRESULT initialized = CreateDeviceIndependentResources(); FAILED(initialized))
+    {
+        Debug::Warning(L"ColorTextView could not initialize text resources: 0x{:08X}", initialized);
+        return;
+    }
+
+    const float fontSize = sizeDips > 2.f ? sizeDips : 16.f;
+    wil::com_ptr_nothrow<IDWriteTextFormat> format;
+    HRESULT result = _dwriteFactory->CreateTextFormat(family ? family : L"Segoe UI",
+                                                      nullptr,
+                                                      DWRITE_FONT_WEIGHT_NORMAL,
+                                                      DWRITE_FONT_STYLE_NORMAL,
+                                                      DWRITE_FONT_STRETCH_NORMAL,
+                                                      fontSize,
+                                                      L"en-us",
+                                                      format.put());
+#if defined(ENABLE_TESTS)
+    result = DebugRenderResult(DebugRenderFault::Format, result);
+#endif
+    if (SUCCEEDED(result))
+    {
+        result = format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, fontSize + _linePaddingTop + _linePaddingBottom, fontSize * 0.8f + _linePaddingTop);
+    }
+    if (FAILED(result))
+    {
+        Debug::Warning(L"ColorTextView kept its previous text format after 0x{:08X}", result);
+        return;
+    }
+
+    _textFormat = std::move(format);
+    _fontSize   = fontSize;
+    ++_layoutSeq;
+    ++_widthSeq;
     _avgCharWidthValid = false;
 
     // Text format changed: cached layouts are not reusable.
@@ -639,7 +662,11 @@ void ColorTextView::AppendText(const std::wstring& more)
 
 void ColorTextView::SetRetentionLimits(const RetentionLimits& limits) noexcept
 {
-    _maxQueuedEvents.store(std::max<size_t>(1u, limits.maxQueuedEvents), std::memory_order_release);
+    _maxQueuedEvents = std::max<size_t>(1u, limits.maxQueuedEvents);
+    if (_etwDelivery)
+    {
+        _etwDelivery->SetLimit(_maxQueuedEvents);
+    }
     _maxRetainedLines     = std::max<size_t>(1u, limits.maxRetainedLines);
     _maxRetainedTextBytes = std::max<uint64_t>(sizeof(wchar_t), limits.maxRetainedTextBytes);
     _maxSearchMatches     = std::max<size_t>(1u, limits.maxSearchMatches);
@@ -668,45 +695,19 @@ std::vector<UINT32> ColorTextView::DebugGetMatchStarts() const
 }
 #endif
 
+void ColorTextView::RevokeEtwDelivery() noexcept
+{
+    if (_etwDelivery)
+    {
+        _etwDelivery->Revoke();
+    }
+}
+
 void ColorTextView::QueueEtwEvent(const Debug::InfoParam& info, std::wstring message)
 {
-    // Use atomic HWND for thread-safe cross-thread access (called from ETW worker thread)
-    const HWND hwnd = _hWndAtomic.load(std::memory_order_acquire);
-    if (! hwnd)
-        return;
-
-    bool shouldPost = false;
+    if (_etwDelivery)
     {
-        auto lock                    = _etwQueueCS.lock();
-        const size_t maxQueuedEvents = _maxQueuedEvents.load(std::memory_order_acquire);
-        while (_etwEventQueue.size() >= maxQueuedEvents)
-        {
-            _etwEventQueue.pop_front();
-            _queueDroppedEvents.fetch_add(1u, std::memory_order_relaxed);
-        }
-        _etwEventQueue.push_back({info, std::move(message)});
-        const uint64_t queueDepth  = static_cast<uint64_t>(_etwEventQueue.size());
-        uint64_t previousHighWater = _queueHighWaterMark.load(std::memory_order_relaxed);
-        while (queueDepth > previousHighWater &&
-               ! _queueHighWaterMark.compare_exchange_weak(previousHighWater, queueDepth, std::memory_order_relaxed, std::memory_order_relaxed))
-        {
-        }
-        // Only post message if no batch notification is already in flight (prevents flooding)
-        if (! _etwBatchPostPending)
-        {
-            _etwBatchPostPending = true;
-            shouldPost           = true;
-        }
-    }
-
-    // Post message outside critical section to avoid potential deadlock
-    if (shouldPost)
-    {
-        if (! PostMessage(hwnd, WndMsg::kColorTextViewEtwBatch, 0, 0))
-        {
-            auto lock            = _etwQueueCS.lock();
-            _etwBatchPostPending = false;
-        }
+        _etwDelivery->Queue(info, std::move(message));
     }
 }
 
@@ -1537,7 +1538,6 @@ LRESULT CALLBACK ColorTextView::WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPA
         if (self)
         {
             self->_hWnd = hwnd;
-            self->_hWndAtomic.store(hwnd, std::memory_order_release);
             InitPostedPayloadWindow(hwnd);
         }
     }
@@ -1548,7 +1548,7 @@ LRESULT CALLBACK ColorTextView::WndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPA
     return self ? self->WndProc(hwnd, msg, wp, lp) : DefWindowProc(hwnd, msg, wp, lp);
 }
 
-void ColorTextView::CreateDeviceIndependentResources()
+HRESULT ColorTextView::CreateDeviceIndependentResources()
 {
     HRESULT hr = S_OK;
 
@@ -1563,7 +1563,7 @@ void ColorTextView::CreateDeviceIndependentResources()
         {
             auto errorMsg = std::format(L"Failed to create D2D1 factory: HRESULT = 0x{:08X}\n", hr);
             OutputDebugStringW(errorMsg.c_str());
-            return;
+            return hr;
         }
     }
     if (! _dwriteFactory)
@@ -1573,22 +1573,31 @@ void ColorTextView::CreateDeviceIndependentResources()
         {
             auto errorMsg = std::format(L"Failed to create DirectWrite factory: HRESULT = 0x{:08X}\n", hr);
             OutputDebugStringW(errorMsg.c_str());
-            return;
+            return hr;
         }
     }
 
     if (! _textFormat)
     {
+        wil::com_ptr_nothrow<IDWriteTextFormat> format;
         hr = _dwriteFactory->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.f, L"en-us", _textFormat.addressof());
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.f, L"en-us", format.put());
+        if (SUCCEEDED(hr))
+        {
+            hr = format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        if (SUCCEEDED(hr))
+        {
+            hr = format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
         if (FAILED(hr))
         {
             auto errorMsg = std::format(L"Failed to create TextFormat Segoe: HRESULT = 0x{:08X}\n", hr);
             OutputDebugStringW(errorMsg.c_str());
-            return;
+            return hr;
         }
-        _textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        _textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        _textFormat        = std::move(format);
+        _avgCharWidthValid = false;
     }
     if (! _gutterTextFormat)
     {
@@ -1604,10 +1613,10 @@ void ColorTextView::CreateDeviceIndependentResources()
         {
             auto errorMsg = std::format(L"Failed to create TextFormat Consolas: HRESULT = 0x{:08X}\n", hr);
             OutputDebugStringW(errorMsg.c_str());
-            return;
+            return hr;
         }
     }
-    _avgCharWidthValid = false;
+    return S_OK;
 }
 
 namespace
@@ -1641,6 +1650,11 @@ namespace
 
 void ColorTextView::RefreshMonitorAdapter(bool topologyChanged)
 {
+    if (_hWnd && topologyChanged && RenderSuspended())
+    {
+        ResumeRendering();
+        Invalidate();
+    }
     if (! _hWnd || ! _d3dDevice || _forceWarp)
         return;
     const HMONITOR monitor = MonitorFromWindow(GetAncestor(_hWnd, GA_ROOT), MONITOR_DEFAULTTONEAREST);
@@ -1651,18 +1665,20 @@ void ColorTextView::RefreshMonitorAdapter(bool topologyChanged)
     if (FindAdapterForMonitor(monitor, selected) && (selected.LowPart != _deviceAdapter.LowPart || selected.HighPart != _deviceAdapter.HighPart))
     {
         DiscardDeviceResources();
-        InvalidateRect(_hWnd, nullptr, FALSE);
+        ResetPresentationState();
+        Invalidate();
     }
 }
 
-void ColorTextView::CreateDeviceResources()
+HRESULT ColorTextView::CreateDeviceResources()
 {
-    // Ensure D2D/DWrite factories exist
-    CreateDeviceIndependentResources();
+    if (const HRESULT initialized = CreateDeviceIndependentResources(); FAILED(initialized))
+        return initialized;
 
-    // Do nothing only if both the D2D context and the swap chain already exist
     if (_d2dCtx && _swapChain)
-        return;
+        return S_OK;
+
+    auto rollback = wil::scope_exit([this] { DiscardDeviceResources(); });
 
     // Create D3D11 device
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -1699,8 +1715,7 @@ void ColorTextView::CreateDeviceResources()
         hr = DxUi::CreateD3D11DeviceWithWarpFallback(flags, levels, _forceWarp, _d3dDevice.put(), &chosen, _d3dContext.put(), &driverType);
     }
 #if defined(ENABLE_TESTS)
-    _debugLastDeviceCreateHr = hr;
-    _debugUsesWarp           = SUCCEEDED(hr) && driverType == D3D_DRIVER_TYPE_WARP;
+    _debugUsesWarp = SUCCEEDED(hr) && driverType == D3D_DRIVER_TYPE_WARP;
 #endif
     if (FAILED(hr))
     {
@@ -1708,7 +1723,7 @@ void ColorTextView::CreateDeviceResources()
         auto errorDeviceMsg = std::format(L"Failed to create D3D11 device: HRESULT = 0x{:08X}\n", hr);
         OutputDebugStringW(errorDeviceMsg.c_str());
 #endif
-        return;
+        return hr;
     }
 #ifdef _DEBUG
     if (driverType == D3D_DRIVER_TYPE_WARP)
@@ -1738,7 +1753,7 @@ void ColorTextView::CreateDeviceResources()
         auto errorMsg = std::format(L"Failed to query DXGI device\n");
         OutputDebugStringW(errorMsg.c_str());
 #endif
-        return;
+        return E_NOINTERFACE;
     }
     wil::com_ptr_nothrow<IDXGIAdapter> dxgiAdapter;
     hr = dxgiDevice->GetAdapter(dxgiAdapter.addressof());
@@ -1748,7 +1763,7 @@ void ColorTextView::CreateDeviceResources()
         auto errorMsg = std::format(L"Failed to get DXGI adapter: HRESULT = 0x{:08X}\n", hr);
         OutputDebugStringW(errorMsg.c_str());
 #endif
-        return;
+        return hr;
     }
     DXGI_ADAPTER_DESC deviceAdapter{};
     _deviceAdapter = SUCCEEDED(dxgiAdapter->GetDesc(&deviceAdapter)) ? deviceAdapter.AdapterLuid : LUID{};
@@ -1759,7 +1774,7 @@ void ColorTextView::CreateDeviceResources()
     {
         auto errorMsg = std::format(L"Failed to get DXGI factory: HRESULT = 0x{:08X}\n", hr);
         OutputDebugStringW(errorMsg.c_str());
-        return;
+        return hr;
     }
 
     // Create swap chain with validation
@@ -1791,7 +1806,7 @@ void ColorTextView::CreateDeviceResources()
         {
             auto errorMsg = std::format(L"Failed to create swap chain (both modes): HRESULT = 0x{:08X}\n", hr);
             OutputDebugStringW(errorMsg.c_str());
-            return;
+            return hr;
         }
     }
     // Disable Alt+Enter
@@ -1806,7 +1821,7 @@ void ColorTextView::CreateDeviceResources()
         auto errorMsg = std::format(L"Failed to create D2D device: HRESULT = 0x{:08X}\n", hr);
         OutputDebugStringW(errorMsg.c_str());
 #endif
-        return;
+        return hr;
     }
 
     _d2dDevice = d2dDev;
@@ -1817,14 +1832,16 @@ void ColorTextView::CreateDeviceResources()
         auto errorMsg = std::format(L"Failed to create D2D device context: HRESULT = 0x{:08X}\n", hr);
         OutputDebugStringW(errorMsg.c_str());
 #endif
-        return;
+        return hr;
     }
 
     _d2dCtx->SetDpi(_dpi, _dpi);
     _d2dCtx->SetUnitMode(D2D1_UNIT_MODE_DIPS);
 
     // Create D2D target for backbuffer
-    CreateSwapChainResources(width, height);
+    hr = CreateSwapChainResources();
+    if (FAILED(hr))
+        return hr;
 
     // Invalidate any device-dependent caches created on a previous device
     _sliceBitmap.reset();
@@ -1834,6 +1851,11 @@ void ColorTextView::CreateDeviceResources()
     ClearTextLayoutEffects();
     ApplyColoringToLayout();
     ApplyColoringToTailLayout();
+    if (FAILED(_brushFailure))
+        return _brushFailure;
+
+    rollback.release();
+    return S_OK;
 }
 
 void ColorTextView::DiscardDeviceResources()
@@ -1873,225 +1895,68 @@ void ColorTextView::DiscardDeviceResources()
     _d3dDevice.reset();
 }
 
-void ColorTextView::CreateSwapChainResources([[maybe_unused]] UINT w, [[maybe_unused]] UINT h)
+HRESULT ColorTextView::CreateSwapChainResources()
 {
-    if (! _d2dCtx || ! _swapChain)
-    {
-        OutputDebugStringA("!!! CreateSwapChainResources: Missing required resources (_rt or _swapChain is null)\n");
-        return;
-    }
+    _d2dCtx->SetTarget(nullptr);
+    _d2dTargetBitmap.reset();
 
-    // Reset previous target bitmap if it exists
-    if (_d2dTargetBitmap)
+    wil::com_ptr_nothrow<IDXGISurface> surface;
+    HRESULT result = _swapChain->GetBuffer(0, IID_PPV_ARGS(surface.put()));
+    if (FAILED(result))
+        return result;
+
+    D2D1_BITMAP_PROPERTIES1 properties{};
+    properties.pixelFormat   = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    properties.dpiX          = _dpi;
+    properties.dpiY          = _dpi;
+    properties.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+
+    wil::com_ptr_nothrow<ID2D1Bitmap1> target;
+    result = _d2dCtx->CreateBitmapFromDxgiSurface(surface.get(), &properties, target.put());
+#if defined(ENABLE_TESTS)
+    result = DebugRenderResult(DebugRenderFault::Backbuffer, result);
+#endif
+    if (FAILED(result))
+        return result;
+
+    _d2dTargetBitmap = std::move(target);
+    _d2dCtx->SetTarget(_d2dTargetBitmap.get());
+    return S_OK;
+}
+
+HRESULT ColorTextView::EnsureBackbufferMatchesClient()
+{
+    RECT rect{};
+    GetClientRect(_hWnd, &rect);
+    const UINT width  = std::max(1u, static_cast<UINT>(rect.right - rect.left));
+    const UINT height = std::max(1u, static_cast<UINT>(rect.bottom - rect.top));
+    _clientDipW       = static_cast<float>(width) * 96.f / _dpi;
+    _clientDipH       = static_cast<float>(height) * 96.f / _dpi;
+
+    wil::com_ptr_nothrow<ID3D11Texture2D> backbuffer;
+    HRESULT result = _swapChain->GetBuffer(0, IID_PPV_ARGS(backbuffer.put()));
+    if (FAILED(result))
+        return result;
+    D3D11_TEXTURE2D_DESC description{};
+    backbuffer->GetDesc(&description);
+    backbuffer.reset();
+
+    if (description.Width != width || description.Height != height)
     {
         _d2dCtx->SetTarget(nullptr);
         _d2dTargetBitmap.reset();
-        OutputDebugStringA("!!! Cleared previous D2D target bitmap\n");
-    }
+        _sliceBitmap.reset();
 
-    wil::com_ptr_nothrow<IDXGISurface> surface;
-    HRESULT hr = _swapChain->GetBuffer(0, IID_PPV_ARGS(surface.addressof()));
-    if (FAILED(hr))
-    {
-        auto errorMsg = std::format(L"Failed to get swap chain buffer: HRESULT = 0x{:08X}\n", hr);
-        OutputDebugStringW(errorMsg.c_str());
-        return;
-    }
-
-#ifdef _DEBUG
-    // Get and log surface description for diagnostics
-    DXGI_SURFACE_DESC surfaceDesc{};
-    hr = surface->GetDesc(&surfaceDesc);
-    if (SUCCEEDED(hr))
-    {
-        RECT rc{};
-        GetClientRect(_hWnd, &rc);
-        auto surfaceMsg = std::format("Surface info: {}x{}, format: {}, sample count: {}\nClient Rect: {}x{}\n",
-                                      surfaceDesc.Width,
-                                      surfaceDesc.Height,
-                                      static_cast<UINT>(surfaceDesc.Format),
-                                      surfaceDesc.SampleDesc.Count,
-                                      rc.right - rc.left,
-                                      rc.bottom - rc.top);
-        OutputDebugStringA(surfaceMsg.c_str());
-    }
-    // Log underlying D3D11 bind flags to verify TARGET eligibility
-    if (auto tex2D = surface.try_query<ID3D11Texture2D>())
-    {
-        D3D11_TEXTURE2D_DESC td{};
-        tex2D->GetDesc(&td);
-        auto bindMsg = std::format("Backbuffer D3D11 BindFlags: 0x{:08X}\n", td.BindFlags);
-        OutputDebugStringA(bindMsg.c_str());
-    }
-    // Validate DPI values
-    if (_dpi <= 0.0f || _dpi > 1000.0f)
-    {
-        auto dpiMsg = std::format("Warning: Invalid DPI value: {}, using default 96.0\n", _dpi);
-        OutputDebugStringA(dpiMsg.c_str());
-        _dpi = 96.0f;
-    }
-#endif
-
-    D2D1_BITMAP_PROPERTIES1 props{};
-    props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
-    // Match the render target's DPI to ensure the bitmap DIP size matches the client DIP size
-    props.dpiX = _dpi;
-    props.dpiY = _dpi;
-    // Create a drawable render target from the backbuffer; D2D requires TARGET and typically CANNOT_DRAW for swap chain surfaces
-    props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-    hr                  = _d2dCtx->CreateBitmapFromDxgiSurface(surface.get(), &props, _d2dTargetBitmap.addressof());
-    if (FAILED(hr))
-    {
-        auto errorMsg = std::format(L"Failed to create D2D bitmap from DXGI surface: HRESULT = 0x{:08X}\n", hr);
-        OutputDebugStringW(errorMsg.c_str());
-
-        // Additional diagnostics for specific error codes
-        switch (hr)
-        {
-            case D2DERR_UNSUPPORTED_PIXEL_FORMAT: OutputDebugStringA("!!! Error: Unsupported pixel format\n"); break;
-            case E_INVALIDARG: OutputDebugStringA("!!! Error: Invalid arguments (check DPI values and bitmap options)\n"); break;
-            case D2DERR_INVALID_CALL: OutputDebugStringA("!!! Error: Invalid call state\n"); break;
-            case E_OUTOFMEMORY: OutputDebugStringA("!!! Error: Out of memory\n"); break;
-            default:
-                auto specificMsg = std::format("!!! Error: Unknown error code 0x{:08X}\n", hr);
-                OutputDebugStringA(specificMsg.c_str());
-                break;
-        }
-        return;
-    }
-    _d2dCtx->SetTarget(_d2dTargetBitmap.get());
-}
-
-bool ColorTextView::RecreateSwapChain(UINT w, UINT h)
-{
-    if (! _d3dDevice)
-        return false;
-
-    // CRITICAL: Properly clean up existing swap chain to avoid "Only one flip model swap chain" error
-    // Release all references to existing swap chain resources first
-    if (_d2dCtx)
-        _d2dCtx->SetTarget(nullptr);
-    _d2dTargetBitmap.reset();
-    _sliceBitmap.reset();
-
-    // Force D3D context to release any deferred references
-    if (_d3dContext)
-    {
+        ResetPresentationState();
+        RequestFullRedraw();
         _d3dContext->ClearState();
         _d3dContext->Flush();
+
+        result = _swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(result))
+            return result;
     }
-
-    // Release the swap chain completely before creating a new one
-    _swapChain.reset();
-
-    wil::com_ptr_nothrow<IDXGIDevice> dxgiDevice;
-    if (! _d3dDevice.try_query_to(dxgiDevice.put()))
-        return false;
-    wil::com_ptr_nothrow<IDXGIAdapter> dxgiAdapter;
-    if (FAILED(dxgiDevice->GetAdapter(dxgiAdapter.addressof())))
-        return false;
-    wil::com_ptr_nothrow<IDXGIFactory2> dxgiFactory2;
-    if (FAILED(dxgiAdapter->GetParent(IID_PPV_ARGS(dxgiFactory2.addressof()))))
-        return false;
-
-    DXGI_SWAP_CHAIN_DESC1 scd{};
-    scd.Width            = w;
-    scd.Height           = h;
-    scd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scd.BufferUsage      = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
-    scd.SampleDesc.Count = 1;
-    scd.BufferCount      = 2;
-    scd.SwapEffect       = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    scd.Scaling          = DXGI_SCALING_NONE;
-    scd.AlphaMode        = DXGI_ALPHA_MODE_IGNORE;
-
-    HRESULT hr = dxgiFactory2->CreateSwapChainForHwnd(_d3dDevice.get(), _hWnd, &scd, nullptr, nullptr, _swapChain.addressof());
-    if (FAILED(hr))
-    {
-#ifdef _DEBUG
-        auto errorMsg = std::format(L"RecreateSwapChain: CreateSwapChainForHwnd failed: 0x{:08X}\n", hr);
-        OutputDebugStringW(errorMsg.c_str());
-#endif
-        return false;
-    }
-
-    // Disable Alt+Enter
-    if (auto f = dxgiFactory2.try_query<IDXGIFactory>())
-        f->MakeWindowAssociation(_hWnd, DXGI_MWA_NO_ALT_ENTER);
-
-    CreateSwapChainResources(std::max(1u, w), std::max(1u, h));
-    return _d2dTargetBitmap != nullptr;
-}
-
-void ColorTextView::EnsureBackbufferMatchesClient()
-{
-    if (! _swapChain || ! _d2dCtx)
-    {
-        OutputDebugStringA("!!! EnsureBackbufferMatchesClient: Missing required resources (_swapChain or _rt is null)\n");
-        return;
-    }
-
-    RECT rc{};
-    GetClientRect(_hWnd, &rc);
-    const UINT clientW = std::max(1u, static_cast<UINT>(rc.right - rc.left));
-    const UINT clientH = std::max(1u, static_cast<UINT>(rc.bottom - rc.top));
-
-    // Current backbuffer size
-    wil::com_ptr_nothrow<ID3D11Texture2D> backbuffer;
-    if (FAILED(_swapChain->GetBuffer(0, IID_PPV_ARGS(backbuffer.addressof()))))
-        return;
-    D3D11_TEXTURE2D_DESC td{};
-    backbuffer->GetDesc(&td);
-
-    // If the buffer already matches the client, nothing to do
-    if (td.Width == clientW && td.Height == clientH)
-    {
-        _clientDipW = static_cast<float>(clientW) * 96.f / _dpi;
-        _clientDipH = static_cast<float>(clientH) * 96.f / _dpi;
-        return;
-    }
-
-#ifdef _DEBUG
-    auto resizeMsg = std::format("ResizeBuffers {}x{} -> {}x{}\n", td.Width, td.Height, clientW, clientH);
-    OutputDebugStringA(resizeMsg.c_str());
-#endif
-
-    // CRITICAL: Release ALL outstanding references to swap chain resources before ResizeBuffers
-    // This is the fix for "cannot be resized unless all outstanding buffer references have been released"
-    _d2dCtx->SetTarget(nullptr); // Remove D2D target first
-    _d2dTargetBitmap.reset();    // Release the D2D bitmap wrapping the backbuffer
-    _sliceBitmap.reset();        // Release slice bitmap to free memory
-    backbuffer.reset();          // Release our reference to the backbuffer texture
-
-    ResetPresentationState();
-    RequestFullRedraw();
-
-    // Force D3D context to release any deferred references
-    if (_d3dContext)
-    {
-        _d3dContext->ClearState();
-        _d3dContext->Flush();
-    }
-
-    HRESULT hr = _swapChain->ResizeBuffers(0, clientW, clientH, DXGI_FORMAT_UNKNOWN, 0);
-    if (FAILED(hr))
-    {
-#ifdef _DEBUG
-        auto errorMsg = std::format(L"Failed to resize swap chain buffers: HRESULT = 0x{:08X}\n", hr);
-        OutputDebugStringW(errorMsg.c_str());
-#endif
-
-        // If resize failed, we need to recreate the entire swap chain
-        if (! RecreateSwapChain(clientW, clientH))
-            return;
-    }
-    else
-    {
-        CreateSwapChainResources(clientW, clientH);
-    }
-
-    _clientDipW = static_cast<float>(clientW) * 96.f / _dpi;
-    _clientDipH = static_cast<float>(clientH) * 96.f / _dpi;
+    return _d2dTargetBitmap ? S_OK : CreateSwapChainResources();
 }
 
 void ColorTextView::InvalidateSliceBitmap()
@@ -2297,7 +2162,6 @@ void ColorTextView::OnCreate(const CREATESTRUCT* pCreateStruct)
     _dpi        = static_cast<float>(GetDpiForWindow(_hWnd));
     _clientDipW = static_cast<float>(pCreateStruct->cx) * 96.f / _dpi;
     _clientDipH = static_cast<float>(pCreateStruct->cy) * 96.f / _dpi;
-    CreateDeviceIndependentResources();
     EnsureLayoutAsync();
 
     // Initialize scrollbars
@@ -2314,17 +2178,28 @@ void ColorTextView::OnSize([[maybe_unused]] UINT width, [[maybe_unused]] UINT he
     if (! _hWnd)
         return;
     // Requery physical client size and current DPI
-    _dpi = static_cast<float>(GetDpiForWindow(_hWnd));
+    const float dpi = static_cast<float>(GetDpiForWindow(_hWnd));
+    if (dpi > 0.f && dpi != _dpi)
+    {
+        _dpi = dpi;
+        ResumeRendering();
+    }
     if (_d2dCtx)
         _d2dCtx->SetDpi(_dpi, _dpi);
 
     // Track DIP client size only; defer swap-chain buffer work to OnPaint to avoid thrash
     RECT rc{};
     GetClientRect(_hWnd, &rc);
-    const UINT pxW = std::max(1u, static_cast<UINT>(rc.right - rc.left));
-    const UINT pxH = std::max(1u, static_cast<UINT>(rc.bottom - rc.top));
-    _clientDipW    = static_cast<float>(pxW) * 96.f / _dpi;
-    _clientDipH    = static_cast<float>(pxH) * 96.f / _dpi;
+    const UINT pxW        = std::max(1u, static_cast<UINT>(rc.right - rc.left));
+    const UINT pxH        = std::max(1u, static_cast<UINT>(rc.bottom - rc.top));
+    const float dipWidth  = static_cast<float>(pxW) * 96.f / _dpi;
+    const float dipHeight = static_cast<float>(pxH) * 96.f / _dpi;
+    if (dipWidth != _clientDipW || dipHeight != _clientDipH)
+    {
+        ResumeRendering();
+    }
+    _clientDipW = dipWidth;
+    _clientDipH = dipHeight;
 
     // Viewport size changed; cached layouts are not reusable.
     _layoutCache.clear();
@@ -2526,6 +2401,58 @@ void ColorTextView::ResetPresentationState()
     _pendingScrollDy    = 0;
     _pendingDirtyRect   = RECT{};
 }
+
+void ColorTextView::HandleFrameFailure(HRESULT error)
+{
+    ResetPresentationState();
+    RequestFullRedraw();
+    ++_consecutiveFrameFailures;
+    Debug::Perf::EmitValue(L"monitor.frame.failure_count", _consecutiveFrameFailures, error);
+
+    if (IsDeviceLoss(error) || RenderSuspended())
+    {
+        DiscardDeviceResources();
+    }
+
+    if (RenderSuspended())
+    {
+        KillTimer(_hWnd, kCaretTimerId);
+        Debug::Warning(L"ColorTextView paused rendering after a failed retry: 0x{:08X}", error);
+        return;
+    }
+
+    // End the current paint before requesting the one automatic full retry.
+    InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void ColorTextView::ResumeRendering() noexcept
+{
+    if (RenderSuspended() && _hasFocus)
+    {
+        _caretBlinkOn = true;
+        SetTimer(_hWnd, kCaretTimerId, kCaretBlinkDelayMs, nullptr);
+    }
+    _consecutiveFrameFailures = 0;
+}
+
+#if defined(ENABLE_TESTS)
+void ColorTextView::DebugInjectRenderFault(DebugRenderFault fault, HRESULT error, unsigned count) noexcept
+{
+    _debugRenderFault      = fault;
+    _debugRenderError      = error;
+    _debugRenderFaultCount = count;
+}
+
+HRESULT ColorTextView::DebugRenderResult(DebugRenderFault fault, HRESULT actual) noexcept
+{
+    if (_debugRenderFaultCount != 0 && _debugRenderFault == fault)
+    {
+        --_debugRenderFaultCount;
+        return _debugRenderError;
+    }
+    return actual;
+}
+#endif
 
 void ColorTextView::CreateFallbackLayoutIfNeeded(size_t visStartLine, size_t visEndLine)
 {
@@ -2907,8 +2834,10 @@ void ColorTextView::DrawScene(bool clearTarget)
 
 void ColorTextView::OnPaint()
 {
-    // TRACER;
     const DxUi::FrameTimestamp frameStarted = _frameClock.Now();
+#if defined(ENABLE_TESTS)
+    ++_debugPaints;
+#endif
 
     PAINTSTRUCT ps{};
     // scope for BeginPaint/EndPaint
@@ -2924,20 +2853,37 @@ void ColorTextView::OnPaint()
 #endif
     }
 
-    CreateDeviceResources();
-    if (! _d2dCtx || ! _swapChain || ! _d3dDevice)
+    if (RenderSuspended())
     {
-        OutputDebugStringA("!!! OnPaint: Missing device or swap chain after CreateDeviceResources, abort paint\n");
         return;
     }
 
-    EnsureBackbufferMatchesClient();
-
     RECT clientRect{};
-    GetClientRect(_hWnd, &clientRect);
+    if (! GetClientRect(_hWnd, &clientRect) || IsRectEmpty(&clientRect))
+        return;
+
+#if defined(ENABLE_TESTS)
+    ++_debugFrameAttempts;
+#endif
+    _brushFailure     = S_OK;
+    HRESULT resources = CreateDeviceResources();
+#if defined(ENABLE_TESTS)
+    _debugLastDeviceCreateHr = resources;
+#endif
+    if (SUCCEEDED(resources))
+    {
+        resources = EnsureBackbufferMatchesClient();
+    }
+    if (FAILED(resources))
+    {
+        DiscardDeviceResources();
+        HandleFrameFailure(resources);
+        return;
+    }
+
+#ifdef _DEBUG
     const UINT clientWidth  = static_cast<UINT>(clientRect.right - clientRect.left);
     const UINT clientHeight = static_cast<UINT>(clientRect.bottom - clientRect.top);
-#ifdef _DEBUG
     if (_swapChain)
     {
         auto tex = wil::com_ptr_nothrow<ID3D11Texture2D>();
@@ -2954,18 +2900,6 @@ void ColorTextView::OnPaint()
     }
 #endif
 
-    if (! _d2dTargetBitmap)
-    {
-        OutputDebugStringA("!!! OnPaint: No D2D target bitmap after backbuffer resize\n");
-        CreateSwapChainResources(clientWidth, clientHeight);
-
-        if (! _d2dTargetBitmap)
-        {
-            OutputDebugStringA("!!! OnPaint: Failed to create D2D target bitmap, aborting paint\n");
-            return;
-        }
-    }
-
     if (_renderMode == RenderMode::AUTO_SCROLL)
     {
         if ((! _tailLayoutValid || ! _tailLayout) && _document.TotalLineCount() > 0)
@@ -2975,7 +2909,7 @@ void ColorTextView::OnPaint()
     }
     else
     {
-        if (! _textLayout && _document.TotalLineCount() > 0)
+        if (! _textLayout && _document.TotalLineCount() > 0 && _failedLayoutSeq != _layoutSeq.load())
         {
             EnsureLayoutAsync();
         }
@@ -3031,9 +2965,6 @@ void ColorTextView::OnPaint()
                 partialEligible = false;
         }
     }
-
-    bool drew        = false;
-    bool usedPartial = false;
 
     HRESULT hr = S_OK;
     if (partialEligible)
@@ -3101,69 +3032,32 @@ void ColorTextView::OnPaint()
             }
 #endif
         }
-
-        if (FAILED(hr))
-        {
-            auto errorMsg = std::format("!!! Partial EndDraw failed: HRESULT = 0x{:08X}\n", hr);
-            OutputDebugStringA(errorMsg.c_str());
-            if (IsDeviceLoss(hr))
-            {
-                DiscardDeviceResources();
-                ResetPresentationState();
-            }
-            RequestFullRedraw();
-        }
-        else
-        {
-            drew        = true;
-            usedPartial = true;
-        }
     }
-
-    if (! drew)
+    else
     {
-        if (! _d2dCtx)
-        {
-            RequestFullRedraw();
-            InvalidateRect(_hWnd, nullptr, FALSE);
-            return;
-        }
-
-        {
-            DxUi::FrameStageScope renderStage(_frameStage, DxUi::FrameStage::Render);
-            _d2dCtx->BeginDraw();
-            auto endDraw = wil::scope_exit([&] { hr = _d2dCtx->EndDraw(); });
-            DrawScene(true);
-        }
-
-        if (FAILED(hr))
-        {
-            auto errorMsg = std::format("!!! EndDraw failed: HRESULT = 0x{:08X}\n", hr);
-            OutputDebugStringA(errorMsg.c_str());
-
-            if (IsDeviceLoss(hr))
-            {
-                OutputDebugStringA("!!! Device lost during full render, discarding resources\n");
-                DiscardDeviceResources();
-                ResetPresentationState();
-            }
-
-            RequestFullRedraw();
-            InvalidateRect(_hWnd, nullptr, FALSE);
-            return;
-        }
-
-        drew        = true;
-        usedPartial = false;
+        DxUi::FrameStageScope renderStage(_frameStage, DxUi::FrameStage::Render);
+        _d2dCtx->BeginDraw();
+        auto endDraw = wil::scope_exit([&] { hr = _d2dCtx->EndDraw(); });
+        DrawScene(true);
     }
 
-    if (! _swapChain)
+#if defined(ENABLE_TESTS)
+    hr = DebugRenderResult(DebugRenderFault::EndDraw, hr);
+#endif
+    if (SUCCEEDED(hr) || IsDeviceLoss(_brushFailure))
+    {
+        hr = _brushFailure;
+    }
+    if (FAILED(hr))
+    {
+        HandleFrameFailure(hr);
         return;
+    }
 
     DXGI_PRESENT_PARAMETERS params{};
     RECT scrollRectPx{};
     POINT scrollOffset{0, 0};
-    if (usedPartial)
+    if (partialEligible)
     {
         scrollRectPx         = viewRectPx;
         const LONG absScroll = scrollAmountPx >= 0 ? scrollAmountPx : -scrollAmountPx;
@@ -3189,24 +3083,20 @@ void ColorTextView::OnPaint()
         DxUi::FrameStageScope presentStage(_frameStage, DxUi::FrameStage::Present);
         presentHr = _swapChain->Present1(syncInterval, 0, &params);
     }
+#if defined(ENABLE_TESTS)
+    presentHr = DebugRenderResult(DebugRenderFault::Present, presentHr);
+#endif
     const DxUi::FrameTimestamp presentFinished = _frameClock.Now();
     if (FAILED(presentHr))
     {
-        auto presentMsg = std::format("!!! Present1 failed: HRESULT = 0x{:08X}\n", presentHr);
-        OutputDebugStringA(presentMsg.c_str());
-
-        if (IsDeviceLoss(presentHr))
-        {
-            OutputDebugStringA("!!! Device lost during Present, discarding resources\n");
-            DiscardDeviceResources();
-        }
-
-        ResetPresentationState();
-        RequestFullRedraw();
-        InvalidateRect(_hWnd, nullptr, FALSE);
+        HandleFrameFailure(presentHr);
         return;
     }
 
+    _consecutiveFrameFailures = 0;
+#if defined(ENABLE_TESTS)
+    ++_debugPresents;
+#endif
     _presentInitialized = true;
     _needsFullRedraw    = false;
     _hasPendingDirty    = false;
@@ -3320,7 +3210,7 @@ void ColorTextView::OnMouseWheel(short delta)
 
 void ColorTextView::Invalidate()
 {
-    if (! _hWnd)
+    if (! _hWnd || RenderSuspended())
         return;
     RequestFullRedraw();
     InvalidateRect(_hWnd, nullptr, FALSE);
@@ -3615,8 +3505,7 @@ void ColorTextView::ApplyColoringToTailLayout()
 
 void ColorTextView::EnsureLayoutAsync()
 {
-    CreateDeviceIndependentResources();
-    if (! _dwriteFactory)
+    if (! _hWnd || FAILED(CreateDeviceIndependentResources()))
         return;
     // Debounce: coalesce rapid requests into a single layout
     if (! _layoutTimerArmed)
@@ -3628,8 +3517,7 @@ void ColorTextView::EnsureLayoutAsync()
 
 void ColorTextView::EnsureLayoutAdaptive(size_t changeSize)
 {
-    CreateDeviceIndependentResources();
-    if (! _dwriteFactory)
+    if (! _hWnd || FAILED(CreateDeviceIndependentResources()))
         return;
 
     // Adaptive timing based on change magnitude:
@@ -3710,6 +3598,28 @@ void ColorTextView::MaybeRefreshVirtualSliceOnScroll()
     }
 }
 
+#if defined(ENABLE_TESTS)
+namespace
+{
+thread_local bool g_failLayoutAllocation = false;
+}
+
+void ColorTextView::DebugForceLayoutAllocationFailure()
+{
+    g_failLayoutAllocation = true;
+    static_cast<void>(AllocateLayoutPacket());
+}
+#endif
+
+std::unique_ptr<ColorTextView::LayoutPacket> ColorTextView::AllocateLayoutPacket()
+{
+#if defined(ENABLE_TESTS)
+    if (std::exchange(g_failLayoutAllocation, false))
+        throw std::bad_alloc();
+#endif
+    return std::make_unique<LayoutPacket>();
+}
+
 void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
 {
     // TRACER;
@@ -3784,7 +3694,8 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
             _layoutCache.erase(it);
             _layoutCache.push_back(std::move(cached));
             // Synthesize packet to avoid worker
-            auto pkt                  = wil::make_unique_nothrow<LayoutPacket>();
+            // Host policy treats allocation failure as fatal before publishing any layout result.
+            auto pkt                  = AllocateLayoutPacket();
             pkt->layout               = _layoutCache.back().layout;
             pkt->seq                  = seq;
             pkt->sliceStartPos        = _layoutCache.back().sliceStartPos;
@@ -3794,8 +3705,10 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
             pkt->sliceFirstDisplayRow = _layoutCache.back().firstDisplayRow;
             pkt->sliceIsFiltered      = _layoutCache.back().isFiltered;
             pkt->filteredRuns         = _layoutCache.back().filteredRuns;
-            std::unique_ptr<LayoutPacket> payload(pkt.release());
-            static_cast<void>(PostMessagePayload(_hWnd, WndMsg::kColorTextViewLayoutReady, 0, std::move(payload)));
+            if (! PostMessagePayload(_hWnd, WndMsg::kColorTextViewLayoutReady, 0, std::move(pkt)))
+            {
+                _failedLayoutSeq = seq;
+            }
             return;
         }
     }
@@ -3862,7 +3775,7 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
         std::vector<FilteredTextRun> filteredRuns;
     };
 
-    auto ctx = std::make_unique<Ctx>(Ctx{_hWndAtomic.load(std::memory_order_acquire),
+    auto ctx = std::make_unique<Ctx>(Ctx{_hWnd,
                                          _dwriteFactory,
                                          _textFormat,
                                          safeWidth,
@@ -3881,8 +3794,7 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
     auto worker = [](PTP_CALLBACK_INSTANCE, PVOID pCtxParam) noexcept -> void
     {
         std::unique_ptr<Ctx> ctx(static_cast<Ctx*>(pCtxParam));
-        const float width     = std::clamp(ctx->width, kMinLayoutWidthDip, kMaxLayoutWidthDip);
-        const UINT32 seqLocal = ctx->seq;
+        const float width = std::clamp(ctx->width, kMinLayoutWidthDip, kMaxLayoutWidthDip);
 
         const HRESULT coinitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(coinitHr))
@@ -3891,17 +3803,12 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
             FAIL_FAST_IF_FAILED(coinitHr);
         }
         [[maybe_unused]] const wil::unique_couninitialize_call coUninit;
-        wil::com_ptr_nothrow<IDWriteTextLayout> lay;
-
+        auto pkt = AllocateLayoutPacket();
+        pkt->seq = ctx->seq;
         if (ctx->dwriteFactory && ctx->textFormat && ! ctx->text.empty())
         {
-            // Use pre-captured text - NO document access in worker thread
-            ctx->dwriteFactory->CreateTextLayout(
-                ctx->text.c_str(), static_cast<UINT32>(ctx->text.size()), ctx->textFormat.get(), width, 1000000.f, lay.addressof());
-
-            auto pkt = wil::make_unique_nothrow<LayoutPacket>();
-            pkt->layout.swap(lay);
-            pkt->seq                  = seqLocal;
+            pkt->result = ctx->dwriteFactory->CreateTextLayout(
+                ctx->text.c_str(), static_cast<UINT32>(ctx->text.size()), ctx->textFormat.get(), width, 1000000.f, pkt->layout.put());
             pkt->sliceStartPos        = ctx->sliceStartPos;
             pkt->sliceEndPos          = ctx->sliceEndPos;
             pkt->sliceFirstLine       = ctx->firstLine;
@@ -3909,29 +3816,14 @@ void ColorTextView::StartLayoutWorker(float layoutWidth, UINT32 seq)
             pkt->sliceFirstDisplayRow = ctx->sliceFirstDisplayRow;
             pkt->sliceIsFiltered      = ctx->sliceIsFiltered;
             pkt->filteredRuns         = std::move(ctx->filteredRuns);
-            std::unique_ptr<LayoutPacket> payload(pkt.release());
-            static_cast<void>(PostMessagePayload(ctx->targetWindow, WndMsg::kColorTextViewLayoutReady, 0, std::move(payload)));
-            return;
         }
-
-        // Failure path
-        auto pkt                  = wil::make_unique_nothrow<LayoutPacket>();
-        pkt->seq                  = seqLocal;
-        pkt->sliceStartPos        = 0;
-        pkt->sliceEndPos          = 0;
-        pkt->sliceFirstLine       = 0;
-        pkt->sliceLastLine        = 0;
-        pkt->sliceFirstDisplayRow = 0;
-        pkt->sliceIsFiltered      = false;
-        pkt->filteredRuns.clear();
-        pkt->layout = nullptr;
-        std::unique_ptr<LayoutPacket> payload(pkt.release());
-        static_cast<void>(PostMessagePayload(ctx->targetWindow, WndMsg::kColorTextViewLayoutReady, 0, std::move(payload)));
+        static_cast<void>(PostMessagePayload(ctx->targetWindow, WndMsg::kColorTextViewLayoutReady, 0, std::move(pkt)));
     };
 
     if (! TrySubmitThreadpoolCallback(worker, rawCtx, nullptr))
     {
-        delete rawCtx;
+        ctx.reset(rawCtx);
+        _failedLayoutSeq = seq;
     }
 }
 namespace
@@ -4556,6 +4448,13 @@ ID2D1SolidColorBrush* ColorTextView::GetBrush(const D2D1_COLOR_F& color)
 
     if (! _d2dCtx)
         return nullptr;
+#if defined(ENABLE_TESTS)
+    if (const HRESULT fault = DebugRenderResult(DebugRenderFault::Brush, S_OK); FAILED(fault))
+    {
+        _brushFailure = fault;
+        return nullptr;
+    }
+#endif
     BrushCacheKey key{color.r, color.g, color.b, color.a};
     if (auto it = _brushCache.find(key); it != _brushCache.end())
     {
@@ -4564,8 +4463,13 @@ ID2D1SolidColorBrush* ColorTextView::GetBrush(const D2D1_COLOR_F& color)
     }
 
     wil::com_ptr_nothrow<ID2D1SolidColorBrush> b;
-    if (FAILED(_d2dCtx->CreateSolidColorBrush(color, b.addressof())) || ! b)
+    const HRESULT result = _d2dCtx->CreateSolidColorBrush(color, b.put());
+    if (FAILED(result) || ! b)
+    {
+        if (SUCCEEDED(_brushFailure) || IsDeviceLoss(result))
+            _brushFailure = FAILED(result) ? result : E_UNEXPECTED;
         return nullptr;
+    }
     PruneBrushCacheIfNeeded();
     BrushCacheEntry entry{};
     entry.brush      = std::move(b);
@@ -4594,7 +4498,7 @@ void ColorTextView::PruneBrushCacheIfNeeded()
 
 void ColorTextView::InvalidateExposedArea(float deltaDipY)
 {
-    if (! _hWnd)
+    if (! _hWnd || RenderSuspended())
         return;
     const float dpiScale    = _dpi > 0.0f ? _dpi / 96.0f : 1.0f;
     const LONG deltaPx      = static_cast<LONG>(std::lround(deltaDipY * dpiScale));
@@ -4820,7 +4724,7 @@ void ColorTextView::EnsureWidthAsync()
 #pragma warning(pop)
 
     auto ctx           = std::make_unique<WidthCtx>();
-    ctx->targetWindow  = _hWndAtomic.load(std::memory_order_acquire);
+    ctx->targetWindow  = _hWnd;
     ctx->dwriteFactory = _dwriteFactory;
     ctx->textFormat    = _textFormat;
     ctx->seq           = seq;
@@ -4842,7 +4746,7 @@ void ColorTextView::EnsureWidthAsync()
 
         auto pkt     = std::make_unique<ColorTextView::WidthPacket>();
         pkt->seq     = widthCtx->seq;
-        pkt->indices = widthCtx->indices;
+        pkt->indices = std::move(widthCtx->indices);
         pkt->widths.resize(widthCtx->texts.size(), 0.f);
 
         if (widthCtx->dwriteFactory && widthCtx->textFormat)
@@ -4873,9 +4777,11 @@ void ColorTextView::EnsureWidthAsync()
 }
 void ColorTextView::DrawLineNumbers()
 {
-    if (! _d2dCtx || _document.TotalLineCount() == 0)
+    if (! _d2dCtx || ! _gutterTextFormat || _document.TotalLineCount() == 0)
         return;
     const auto gutterBrush = GetBrush(_theme.gutterFg);
+    if (! gutterBrush)
+        return;
     const float lineHeight = GetLineHeight();
     // Fast path: Compute visible logical lines from display rows.
     const float viewTop    = std::max(0.f, _scrollY - _padding);
@@ -5023,7 +4929,10 @@ void ColorTextView::DrawCaret()
     _d2dCtx->GetTransform(&prev);
     _d2dCtx->SetTransform(D2D1::Matrix3x2F::Translation(tx, ty));
     D2D1_RECT_F caret = D2D1::RectF(cx, yBase + cy, cx + 1.f, yBase + cy + m.height);
-    _d2dCtx->FillRectangle(caret, GetBrush(_theme.caret));
+    if (auto* brush = GetBrush(_theme.caret))
+    {
+        _d2dCtx->FillRectangle(caret, brush);
+    }
     _d2dCtx->SetTransform(prev);
 }
 
@@ -5625,12 +5534,8 @@ LRESULT ColorTextView::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return OnAppWidthReady(pkt.release());
         }
         case WM_NCDESTROY:
+            RevokeEtwDelivery();
             DestroyFindBar();
-            _hWndAtomic.store(nullptr, std::memory_order_release);
-            {
-                auto lock            = _etwQueueCS.lock();
-                _etwBatchPostPending = false;
-            }
             static_cast<void>(DrainPostedPayloadsForWindow(hwnd));
             SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
             _hWnd = nullptr;
@@ -5648,7 +5553,6 @@ void ColorTextView::OnExitSizeMove()
 {
     _inSizeMove = false;
 
-    EnsureBackbufferMatchesClient();
     Invalidate();
 }
 
@@ -5699,6 +5603,16 @@ LRESULT ColorTextView::OnAppLayoutReady(LayoutPacket* pkt)
     if (pkt->seq != _layoutSeq.load())
     {
         return 0;
+    }
+
+    if (! pkt->layout)
+    {
+        _failedLayoutSeq = pkt->seq;
+        if (FAILED(pkt->result))
+        {
+            Debug::Warning(L"ColorTextView layout could not be built: 0x{:08X}", pkt->result);
+            return 0;
+        }
     }
 
     _textLayout.swap(pkt->layout);
@@ -5775,27 +5689,19 @@ LRESULT ColorTextView::OnAppLayoutReady(LayoutPacket* pkt)
 
 LRESULT ColorTextView::OnAppEtwBatch()
 {
+    const auto delivery = _etwDelivery;
+    if (! delivery)
+    {
+        return 0;
+    }
+
     const DxUi::FrameTimestamp batchDrainStarted = _frameClock.Now();
     // Cap batch size to avoid blocking the UI thread for too long on mega-bursts.
     // The queue keeps overflow in place so producers do not contend with a front insert under the lock.
-    constexpr size_t kMaxBatchSize = 200;
-    std::vector<Document::InfoLineInput> batch;
-    size_t queueDepthAtDrain     = 0;
-    size_t drainedCountForMetric = 0;
-    {
-        auto lock               = _etwQueueCS.lock();
-        const size_t drainCount = std::min(kMaxBatchSize, _etwEventQueue.size());
-        queueDepthAtDrain       = _etwEventQueue.size();
-        batch.reserve(drainCount);
-        drainedCountForMetric = drainCount;
-
-        for (size_t i = 0; i < drainCount; ++i)
-        {
-            auto& entry = _etwEventQueue.front();
-            batch.push_back(Document::InfoLineInput{.info = entry.info, .text = std::move(entry.message)});
-            _etwEventQueue.pop_front();
-        }
-    }
+    constexpr size_t kMaxBatchSize     = 200;
+    size_t queueDepthAtDrain           = 0;
+    auto batch                         = delivery->TakeBatch(kMaxBatchSize, queueDepthAtDrain);
+    const size_t drainedCountForMetric = batch.size();
 
     if (! batch.empty())
     {
@@ -5879,11 +5785,7 @@ LRESULT ColorTextView::OnAppEtwBatch()
             UpdateWindow(_hWnd);
         }
 
-        size_t remainingAtAppendEnd = 0;
-        {
-            auto lock            = _etwQueueCS.lock();
-            remainingAtAppendEnd = _etwEventQueue.size();
-        }
+        const size_t remainingAtAppendEnd = delivery->Depth();
         Debug::Perf::EmitDurationUs(L"monitor.etw.document_append_batch_us",
                                     Debug::Perf::ElapsedUs(appendStarted),
                                     static_cast<uint64_t>(drainedCount),
@@ -5892,30 +5794,7 @@ LRESULT ColorTextView::OnAppEtwBatch()
     }
 
     size_t remainingAfterDrain = 0;
-    bool repostRequested       = false;
-    {
-        auto lock           = _etwQueueCS.lock();
-        remainingAfterDrain = _etwEventQueue.size();
-        if (remainingAfterDrain > 0 && _hWnd)
-        {
-            _etwBatchPostPending = true;
-            repostRequested      = true;
-        }
-        else
-        {
-            _etwBatchPostPending = false;
-        }
-    }
-
-    if (repostRequested)
-    {
-        if (! PostMessage(_hWnd, WndMsg::kColorTextViewEtwBatch, 0, 0))
-        {
-            auto lock            = _etwQueueCS.lock();
-            _etwBatchPostPending = false;
-            repostRequested      = false;
-        }
-    }
+    const bool repostRequested = delivery->FinishBatch(remainingAfterDrain);
 
     if (drainedCountForMetric != 0u)
     {
@@ -6000,7 +5879,11 @@ LRESULT ColorTextView::OnAppWidthReady(WidthPacket* pkt)
 
 void ColorTextView::OnDpiChanged(UINT newDpi, const RECT* suggested)
 {
-    _dpi = static_cast<float>(newDpi);
+    if (newDpi && _dpi != static_cast<float>(newDpi))
+    {
+        _dpi = static_cast<float>(newDpi);
+        ResumeRendering();
+    }
     if (_d2dCtx)
         _d2dCtx->SetDpi(_dpi, _dpi);
     if (suggested)
@@ -6013,41 +5896,17 @@ void ColorTextView::OnDpiChanged(UINT newDpi, const RECT* suggested)
                      suggested->bottom - suggested->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    // Ensure swap chain matches new physical client size at this DPI
-    RECT rc{};
-    GetClientRect(_hWnd, &rc);
-    const UINT pxW = std::max(1u, static_cast<UINT>(rc.right - rc.left));
-    const UINT pxH = std::max(1u, static_cast<UINT>(rc.bottom - rc.top));
-    if (_swapChain)
+    // Detach the old DPI bitmap. The next paint refreshes it through the same recovery budget as resize.
+    if (_d2dCtx)
     {
-        if (_d2dCtx)
-            _d2dCtx->SetTarget(nullptr);
+        _d2dCtx->SetTarget(nullptr);
         _d2dTargetBitmap.reset();
-        _sliceBitmap.reset();
-
-        HRESULT hr = _swapChain->ResizeBuffers(0, pxW, pxH, DXGI_FORMAT_UNKNOWN, 0);
-        if (FAILED(hr))
-        {
-#ifdef _DEBUG
-            auto errorMsg = std::format(L"OnDpiChanged: ResizeBuffers failed: 0x{:08X}; recreating swap chain.\n", hr);
-            OutputDebugStringW(errorMsg.c_str());
-#endif
-
-            if (! RecreateSwapChain(pxW, pxH))
-                return;
-        }
-        else
-        {
-            CreateSwapChainResources(pxW, pxH);
-        }
-        _clientDipW = static_cast<float>(pxW) * 96.f / _dpi;
-        _clientDipH = static_cast<float>(pxH) * 96.f / _dpi;
+        ResetPresentationState();
     }
-    else
-    {
-        _clientDipW = static_cast<float>(pxW) * 96.f / _dpi;
-        _clientDipH = static_cast<float>(pxH) * 96.f / _dpi;
-    }
+    RECT rect{};
+    GetClientRect(_hWnd, &rect);
+    _clientDipW = static_cast<float>(std::max(1L, rect.right - rect.left)) * 96.f / _dpi;
+    _clientDipH = static_cast<float>(std::max(1L, rect.bottom - rect.top)) * 96.f / _dpi;
 
     _avgCharWidthValid = false;
     UpdateGutterWidth();
@@ -6082,7 +5941,10 @@ void ColorTextView::OnSetFocus()
     _hasFocus     = true;
     _caretBlinkOn = true;
     // Start caret blink timer
-    SetTimer(_hWnd, kCaretTimerId, kCaretBlinkDelayMs, nullptr);
+    if (! RenderSuspended())
+    {
+        SetTimer(_hWnd, kCaretTimerId, kCaretBlinkDelayMs, nullptr);
+    }
     Invalidate();
 }
 void ColorTextView::OnKillFocus()
