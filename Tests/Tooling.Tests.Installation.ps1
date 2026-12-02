@@ -49,6 +49,13 @@ if((Test-Path -LiteralPath $rotatable[0].FullName) -or
     [IO.File]::ReadAllText((Join-Path $unmarkedBackup 'owner.txt')) -cne 'preserve'){
     throw 'Backup retirement did not preserve the independently authored files.'
 }
+$managedBeforeEdit=@(Get-ChildItem -LiteralPath (Split-Path $destination) -Directory -Filter 'RedMonitor.previous-*' |
+    Where-Object { $_.FullName -notin @($authoredBackup,$unmarkedBackup) })
+if($managedBeforeEdit.Count -ne 1){throw 'Expected one recent managed rollback.'}
+$authoredFolder=Join-Path $managedBeforeEdit[0].FullName 'empty-authored-folder'
+[void][IO.Directory]::CreateDirectory($authoredFolder)
+Invoke-Control $true 'preserve-authored-directory' -Destination $destination
+if(!(Test-Path -LiteralPath $authoredFolder -PathType Container)){throw 'Backup retirement removed an independently authored directory.'}
 $installedReceipt=(Get-FileHash -LiteralPath (Join-Path $destination 'package-receipt.json')).Hash
 $installedOwner=(Get-FileHash -LiteralPath (Join-Path $destination '.redmonitor-install.json')).Hash
 $rollbackSeen=$false

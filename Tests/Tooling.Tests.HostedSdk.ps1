@@ -44,3 +44,55 @@ foreach($phase in @('Static','ReleaseTestBuild','ReleaseTest','Production','Qual
     }}}
 }
 Write-Host "PASS hosted SDK adapter: $count actual role/profile/architecture/availability combinations; no native qualification."
+
+$fullSelection = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$manualFull'
+})
+$qualificationExit = @($ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains('Explicit native qualification finished.')
+})
+if ($fullSelection.Count -ne 1 -or $qualificationExit.Count -ne 1) { throw 'Expected the real manual qualification routing.' }
+$text = $ast.Extent.Text
+$first = $fullSelection[0].Extent.StartOffset
+$last = $qualificationExit[0].Extent.EndOffset
+$manual = [scriptblock]::Create(@'
+param($Platform,$Configuration,$QualificationScope,$root,$ManualCalls)
+$Phase = 'Qualification'
+$context = @{ fixture = $true }
+$number = '123'
+$profile = @('-Platform',$Platform,'-Configuration',$Configuration)
+$evidenceDirectory = Join-Path $root '.build/test-runs'
+[void][IO.Directory]::CreateDirectory($evidenceDirectory)
+function Run {
+    param($Script, $CommandArguments)
+    $ManualCalls.Add(@{script=$Script;arguments=@($CommandArguments)})
+    if ($Script -ceq 'test.ps1' -and 'ContainedInstallation' -cin $CommandArguments) {
+        $installRun = [IO.Directory]::CreateDirectory((Join-Path $root '.build/installation-tests/exact'))
+        @{passed=$true;packageReceiptSha256=('1'*64)} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installRun.FullName 'receipt.json')
+    }
+}
+function Invoke-CiAssertionProbe {
+    param($Context,$Executable,$ExpectedExitCode)
+    $ManualCalls.Add(@{script='assertion';arguments=@($Executable,$ExpectedExitCode)})
+}
+'@ + [Environment]::NewLine + $text.Substring($first, $last - $first))
+foreach ($platform in 'x64','ARM64') {
+    foreach ($configuration in 'Debug','Release','ASan Debug') {
+        foreach ($scope in 'Normal','Full') {
+            $run = Join-Path $fixture "$platform-$($configuration.Replace(' ','-'))-$scope"
+            $sequence = [Collections.Generic.List[object]]::new()
+            & $manual $platform $configuration $scope $run $sequence
+            $fullRelease = $scope -ceq 'Full' -and $configuration -ceq 'Release'
+            $expected = if ($fullRelease) { 'test.ps1,assertion,build.ps1,test.ps1' } else { 'test.ps1,assertion' }
+            if (($sequence.script -join ',') -cne $expected -or ('-IncludeLiveEtw' -cin $sequence[0].arguments) -ne ($scope -ceq 'Full')) {
+                throw "Incorrect qualification sequence for $platform $configuration $scope."
+            }
+            if ($fullRelease -and ('-ProductionOnly' -cnotin $sequence[2].arguments -or 'false' -cnotin $sequence[2].arguments -or
+                'ContainedInstallation' -cnotin $sequence[3].arguments -or
+                !(Test-Path -LiteralPath (Join-Path $run ".build/test-runs/contained-installation-$platform.json") -PathType Leaf))) {
+                throw "Full Release did not run and retain its separate production installation check for $platform."
+            }
+        }
+    }
+}
+Write-Host 'PASS 12 actual manual qualification routes and their separate evidence.'

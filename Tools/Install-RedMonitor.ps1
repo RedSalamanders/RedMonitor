@@ -96,13 +96,22 @@ function Remove-VerifiedBackup([string]$BackupPath, [string]$Destination) {
     foreach ($file in $backupPackage.files.source) { [void]$files.Add($file) }
     [void]$files.Add($backupPackage.receipt)
     [void]$files.Add($ownerPath)
+    $expectedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $files) {
+        for ($expected = [IO.Path]::GetDirectoryName($file); $expected -ine $backupRoot; $expected = [IO.Path]::GetDirectoryName($expected)) {
+            [void]$expectedDirectories.Add($expected)
+        }
+    }
     $directories = [Collections.Generic.List[string]]::new()
     $directories.Add($backupRoot)
     for ($index = 0; $index -lt $directories.Count; ++$index) {
         foreach ($entry in Get-ChildItem -LiteralPath (Assert-NoReparse $directories[$index]) -Force) {
             if (!$entry.FullName.StartsWith($backupRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or
                 ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
-            if ($entry.PSIsContainer) { $directories.Add($entry.FullName) }
+            if ($entry.PSIsContainer) {
+                if (!$expectedDirectories.Contains($entry.FullName)) { return }
+                $directories.Add($entry.FullName)
+            }
             elseif (!$files.Contains($entry.FullName)) { return }
         }
     }
