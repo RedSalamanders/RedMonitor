@@ -173,19 +173,23 @@ remain separately open.
 
 ### Static phase
 
-None.
+The shared PR workflow checks the vcpkg baseline and member naming configuration before invoking the product's
+compiler-free adapter. Semantic Clang-Tidy uses the separate explicit native route.
 
 ### Test build and regression
 
-The adapter retains all six normal native scenarios. Release test builds explicitly enable viewer hooks; ProductionOnly
-builds the viewer and satellites with ViewerTests false, excluding console test targets. BuildNumber freezes the third
-PE version field and is recorded and checked before the build receipt is accepted. The Release failure probe uses the
-same client condition check as the normal severity scenario.
+The hosted `ReleaseTest` adapter verifies the exact 17 Regression scenarios on each native architecture. `LiveEtw`
+and `ContainedInstallation` remain product-owned acceptance scopes with separate receipts. Release test builds
+explicitly enable viewer hooks. ProductionOnly builds the viewer and satellites with ViewerTests false, excluding
+console test targets. BuildNumber freezes the third PE version field and is recorded and checked before the build
+receipt is accepted. The Release failure probe uses the same client condition check as the normal severity scenario.
 
 ### Production and packaging
 
-package.ps1 consumes the exact current build receipt, bundles runtime/data closure and runs clean-extraction
---runtime-contract.
+`package.ps1` consumes the exact current build receipt, bundles the runtime and data closure, and runs
+`--runtime-contract` from a new extraction. The hosted adapter requires a fresh version 1 smoke result that
+records passed execution and binds the exact ZIP digest to the admitted source, architecture and run attempt.
+Diagnostic packages and off-architecture content checks record skipped execution when a result is requested.
 
 ### Publication
 

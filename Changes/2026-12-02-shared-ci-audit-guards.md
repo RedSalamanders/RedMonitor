@@ -1,0 +1,1 @@
+- Require an executed clean-extraction runtime result for the exact hosted production ZIP. Keep the 17-scenario Regression receipt separate from LiveEtw and ContainedInstallation.
