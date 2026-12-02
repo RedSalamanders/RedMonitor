@@ -68,7 +68,9 @@ function Run {
     $ManualCalls.Add(@{script=$Script;arguments=@($CommandArguments)})
     if ($Script -ceq 'test.ps1' -and 'ContainedInstallation' -cin $CommandArguments) {
         $installRun = [IO.Directory]::CreateDirectory((Join-Path $root '.build/installation-tests/exact'))
-        @{passed=$true;packageReceiptSha256=('1'*64)} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installRun.FullName 'receipt.json')
+        $receiptPath = Join-Path $installRun.FullName 'receipt.json'
+        @{passed=$true;packageReceiptSha256=('1'*64)} | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+        [IO.File]::SetLastWriteTimeUtc($receiptPath, [DateTime]::UtcNow.AddDays(-1))
     }
 }
 function Invoke-CiAssertionProbe {
@@ -80,17 +82,28 @@ foreach ($platform in 'x64','ARM64') {
     foreach ($configuration in 'Debug','Release','ASan Debug') {
         foreach ($scope in 'Normal','Full') {
             $run = Join-Path $fixture "$platform-$($configuration.Replace(' ','-'))-$scope"
+            $fullRelease = $scope -ceq 'Full' -and $configuration -ceq 'Release'
+            if ($fullRelease) {
+                $previous = [IO.Directory]::CreateDirectory((Join-Path $run '.build/installation-tests/previous'))
+                $previousReceipt = Join-Path $previous.FullName 'receipt.json'
+                @{passed=$true;packageReceiptSha256=('2'*64)} | ConvertTo-Json | Set-Content -LiteralPath $previousReceipt
+                [IO.File]::SetLastWriteTimeUtc($previousReceipt, [DateTime]::UtcNow.AddDays(1))
+            }
             $sequence = [Collections.Generic.List[object]]::new()
             & $manual $platform $configuration $scope $run $sequence
-            $fullRelease = $scope -ceq 'Full' -and $configuration -ceq 'Release'
             $expected = if ($fullRelease) { 'test.ps1,assertion,build.ps1,test.ps1' } else { 'test.ps1,assertion' }
             if (($sequence.script -join ',') -cne $expected -or ('-IncludeLiveEtw' -cin $sequence[0].arguments) -ne ($scope -ceq 'Full')) {
                 throw "Incorrect qualification sequence for $platform $configuration $scope."
             }
-            if ($fullRelease -and ('-ProductionOnly' -cnotin $sequence[2].arguments -or 'false' -cnotin $sequence[2].arguments -or
-                'ContainedInstallation' -cnotin $sequence[3].arguments -or
-                !(Test-Path -LiteralPath (Join-Path $run ".build/test-runs/contained-installation-$platform.json") -PathType Leaf))) {
-                throw "Full Release did not run and retain its separate production installation check for $platform."
+            if ($fullRelease) {
+                if ('-ProductionOnly' -cnotin $sequence[2].arguments -or 'false' -cnotin $sequence[2].arguments -or
+                    'ContainedInstallation' -cnotin $sequence[3].arguments) {
+                    throw "Full Release did not run the separate production installation check for $platform."
+                }
+                $retained = Get-Content -LiteralPath (Join-Path $run ".build/test-runs/contained-installation-$platform.json") -Raw | ConvertFrom-Json
+                if ($retained.packageReceiptSha256 -cne ('1' * 64)) {
+                    throw "Full Release did not retain the current installation receipt for $platform."
+                }
             }
         }
     }
