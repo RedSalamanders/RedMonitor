@@ -9,11 +9,16 @@ Release by default; Debug and ASan Debug are diagnostic packages.
 Return the generated ZIP, staging and extraction paths for a verified consumer staging operation.
 .PARAMETER DxUiSdkInputDescriptor
 Independent local descriptor required to reopen the exact leased SDK notice payload when the build used SDK inputs.
+.PARAMETER CiSmokeResultPath
+Unique hosted result path beneath .build/logs/package-smoke. Records the extracted runtime check and ZIP digest.
+.PARAMETER CiEngineRoot
+Exact engine checkout for the hosted result writer. Defaults to .ci-engine.
 #>
 [CmdletBinding()]
 param([ValidateSet('x64','ARM64')][string]$Platform='x64',
       [ValidateSet('Debug','Release','ASan Debug')][string]$Configuration='Release', [switch]$PassThru,
-      [string]$DxUiSdkInputDescriptor='')
+      [string]$DxUiSdkInputDescriptor='', [string]$CiSmokeResultPath='',
+      [string]$CiEngineRoot=(Join-Path $PSScriptRoot '.ci-engine'))
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'Build/Toolchain.psm1') -Force
@@ -111,28 +116,44 @@ $packageFiles=@(Get-ChildItem -LiteralPath $stage -Recurse -File|ForEach-Object 
     ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $stage 'package-receipt.json') -Encoding utf8
 $zip=Join-Path $root "RedMonitor-$Platform-$($Configuration.Replace(' ','-')).zip"
 Compress-Archive -Path "$stage/*" -DestinationPath $zip
-$extracted=Join-Path $root 'extracted'
-Expand-Archive -LiteralPath $zip -DestinationPath $extracted
-foreach($file in $packageFiles){
-    if((Get-FileHash -LiteralPath (Join-Path $extracted $file.path)).Hash -cne $file.sha256){throw "Package extraction changed $($file.path)"}
+if ($CiSmokeResultPath) {
+    Import-Module (Join-Path $CiEngineRoot 'Tools/Modules/Ci.PackageSmoke.psm1')
+    $smokeHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 }
-if(Test-Path -LiteralPath (Join-Path $extracted 'Common.dll')){
-    throw 'Standalone package contains a legacy shared DLL.'
-}
-if($Configuration -eq 'Release' -and ($Platform -eq 'x64' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64')){
-    $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $extracted 'RedMonitor.exe'))
-    $start.ArgumentList.Add('--runtime-contract')
-    $start.UseShellExecute=$false;$start.CreateNoWindow=$true
-    $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
-    $start.Environment['PATH']=Join-Path $env:SystemRoot 'System32'
-    $process=[Diagnostics.Process]::new();$process.StartInfo=$start
-    try{
-        if(-not $process.Start()){throw 'Could not launch the extracted runtime contract.'}
-        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(30000)){$process.Kill($true);$process.WaitForExit();throw 'Owned runtime contract timed out.'}
-        [IO.File]::WriteAllText((Join-Path $root 'runtime-contract.log'),$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult())
-        if($process.ExitCode -ne 0){throw "Extracted runtime contract failed: $($process.ExitCode)"}
-    }finally{$process.Dispose()}
+$smokeStatus = 'failed'
+try {
+    $extracted=Join-Path $root 'extracted'
+    Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+    foreach($file in $packageFiles){
+        if((Get-FileHash -LiteralPath (Join-Path $extracted $file.path)).Hash -cne $file.sha256){throw "Package extraction changed $($file.path)"}
+    }
+    if(Test-Path -LiteralPath (Join-Path $extracted 'Common.dll')){
+        throw 'Standalone package contains a legacy shared DLL.'
+    }
+    if($Configuration -eq 'Release' -and ($Platform -eq 'x64' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64')){
+        $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $extracted 'RedMonitor.exe'))
+        $start.ArgumentList.Add('--runtime-contract')
+        $start.WorkingDirectory=$extracted
+        $start.UseShellExecute=$false;$start.CreateNoWindow=$true
+        $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+        $start.Environment['PATH']=Join-Path $env:SystemRoot 'System32'
+        $process=[Diagnostics.Process]::new();$process.StartInfo=$start
+        try{
+            if(-not $process.Start()){throw 'Could not launch the extracted runtime contract.'}
+            $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+            if(-not $process.WaitForExit(30000)){$process.Kill($true);$process.WaitForExit();throw 'Owned runtime contract timed out.'}
+            [IO.File]::WriteAllText((Join-Path $root 'runtime-contract.log'),$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult())
+            if($process.ExitCode -ne 0){throw "Extracted runtime contract failed: $($process.ExitCode)"}
+        }finally{$process.Dispose()}
+        $smokeStatus = 'passed'
+    } else {
+        $smokeStatus = 'skipped'
+    }
+} finally {
+    if ($CiSmokeResultPath) {
+        Write-CiPackageSmokeResult -Root $PSScriptRoot -Path $CiSmokeResultPath -Platform $Platform -Status $smokeStatus `
+            -RunnableArchive $zip -RunnableSha256 $smokeHash
+    }
 }
 Write-Host "Package: $zip"
 if($PassThru){[pscustomobject]@{zip=$zip;stage=$stage;extracted=$extracted}}
