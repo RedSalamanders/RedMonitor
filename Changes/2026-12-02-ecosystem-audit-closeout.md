@@ -1,1 +1,0 @@
-- Close the RedMonitor ecosystem audit and record the native x64 and ARM64 validation, installer and performance evidence.

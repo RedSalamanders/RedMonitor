@@ -1,1 +1,0 @@
-- Bound viewer rendering recovery and ETW delivery during shutdown. Guard export and settings paths, distinguish cancellation from I/O failure, and preserve the winning settings profile. Qualify worker crash handling, bounded UTF-8 logging, and verified rollback from the packaged installer.
