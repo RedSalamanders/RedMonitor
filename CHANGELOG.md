@@ -3,6 +3,10 @@
 Entries are generated from [Changes](Changes/README.md). Existing release notes remain in their original locations.
 
 ## Unreleased
+- Advance the shared CI engine pin and workflow callers to d8ace293, which archives the completed ecosystem audit.
+- Identify the installer receipt by its new run path so hosted Full qualification can retain the current result even when runner timestamps overlap.
+- Bound viewer rendering recovery and ETW delivery during shutdown. Guard export and settings paths, distinguish cancellation from I/O failure, and preserve the winning settings profile. Qualify worker crash handling, bounded UTF-8 logging, and verified rollback from the packaged installer.
+- Close the RedMonitor ecosystem audit and record the native x64 and ARM64 validation, installer and performance evidence.
 - Require an executed clean-extraction runtime result for the exact hosted production ZIP. Keep the 17-scenario Regression receipt separate from LiveEtw and ContainedInstallation.
 - Adopt the shared CI engine revision with the common exact-head candidate admission checks.
 - Keep the RedHome convergence links valid across plan archival.
