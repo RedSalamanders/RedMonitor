@@ -198,6 +198,11 @@ Diagnostic packages and off-architecture content checks record skipped execution
 
 ### Publication
 
+The [shared Project release action](https://github.com/RedSalamanders/.github/blob/main/Specs/ProjectRelease.md)
+reads the version base from [`support/Version.h`](../../support/Version.h). The picker selects a branch
+and version before the action merges the version PR and qualifies that branch. Choose **Release** or
+**Release + WinGet** to publish the qualified ZIPs.
+
 Application publication uses the organization WINGET_TOKEN under the owner's current public-repositories-except-DxUi
 access policy. RedSalamander and RedXe repository overrides have been removed; all six repositories are public, and
 private applications remain excluded until their separate public transition. The explicitly dispatched trusted-main
