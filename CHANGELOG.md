@@ -3,6 +3,7 @@
 Entries are generated from [Changes](Changes/README.md). Existing release notes remain in their original locations.
 
 ## Unreleased
+- Keep shared WinGet installer metadata at the manifest root and use the exact GitHub release date for native installation checks and submission.
 - Adopt the shared release picker and action. The version PR precedes qualification, and the operator can publish the qualified ZIPs with or without a WinGet submission.
 - Advance the shared CI engine pin and workflow callers to d8ace293, which archives the completed ecosystem audit.
 - Identify the installer receipt by its new run path so hosted Full qualification can retain the current result even when runner timestamps overlap.
