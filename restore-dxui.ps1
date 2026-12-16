@@ -5,8 +5,8 @@ $ErrorActionPreference = 'Stop'
 $pinPath = Join-Path $PSScriptRoot 'Dependencies/DxUi.lock.json'
 $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
 if ($pin.repository -cne 'https://github.com/RedSalamanders/DxUi' -or
-    $pin.commit -cnotmatch '^[0-9a-f]{40}$' -or $pin.apiRevision -ne 4 -or
-    @($pin.targets).Count -ne 1 -or $pin.targets[0] -cne 'DxUi') { throw 'Invalid exact DxUi API-4 lock.' }
+    $pin.commit -cnotmatch '^[0-9a-f]{40}$' -or $pin.apiRevision -ne 6 -or
+    @($pin.targets).Count -ne 1 -or $pin.targets[0] -cne 'DxUi') { throw 'Invalid exact DxUi API-6 lock.' }
 $dependencyRoot = Join-Path $PSScriptRoot '.build/dependencies/DxUi'
 $source = Join-Path $dependencyRoot "source/$($pin.commit)"
 if (-not (Test-Path -LiteralPath $source)) {
@@ -36,10 +36,7 @@ if(Test-Path -LiteralPath $directoryIdentity){
     New-Item -ItemType Directory -Force -Path $output|Out-Null
     [IO.File]::WriteAllText($directoryIdentity,$identity.Fingerprint)
 }
-# The pinned DxUi installer makes a partial vcpkg clone, which vcpkg cannot read (Build/VcpkgToolCheckout.psm1);
-# it reuses this complete checkout instead.
-Import-Module (Join-Path $PSScriptRoot 'Build/VcpkgToolCheckout.psm1') -Force
-Initialize-VcpkgToolCheckout -ToolIdentityPath (Join-Path $source 'vcpkg-tool.json') -ToolRoot (Join-Path $output 'vcpkg-tool')
+# The API 6 installer owns the full vcpkg checkout under this identity.
 & (Join-Path $source 'vcpkg-install.ps1') -Platform $Platform -OutputRoot $output
 if ($LASTEXITCODE -ne 0) { throw 'DxUi dependency restore failed.' }
 $properties = [ordered]@{
@@ -60,4 +57,4 @@ $identityJson=$identity | ConvertTo-Json -Depth 7
 if (-not (Test-Path -LiteralPath $identityPath) -or [IO.File]::ReadAllText($identityPath).TrimEnd() -cne $identityJson) {
     [IO.File]::WriteAllText($identityPath,$identityJson)
 }
-Write-Host "DxUi $($pin.commit), API 4, $Platform restored."
+Write-Host "DxUi $($pin.commit), API $($pin.apiRevision), $Platform restored."

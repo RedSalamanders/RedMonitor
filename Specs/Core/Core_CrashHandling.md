@@ -9,8 +9,13 @@ RedMonitor writes local minidumps for fatal viewer failures. The producer SDK st
 - A complete flushed "RedMonitor-report-*.dmp" is followed by an atomically published UTF-16 leaf name in "pending.txt". A failed report leaves any earlier pending notice intact. Reports and notices stay local.
 - Help, distribution contract checks, hidden self-tests and performance captures skip the user crash store. Test builds admit the isolated "--crash-probe" and "--crash-probe-worker" commands through the owned harness. Production builds reject both commands.
 - Owned listener, settings and file workers reserve the same emergency stack on entry. Test-enabled builds admit isolated viewer layout and settings watcher allocation probes through the owned harness.
+- Before constructing DxUi hosts, the viewer installs protocol 2 process hooks. The synchronous reporter uses the faulting thread's saved context and the same fixed-storage dump writer. Hidden runs keep the user store disabled. DxUi terminates after reporting. Direct control construction has a failure scope that ends before ordinary message dispatch. After child hosts and work retire, the EXE retries busy shutdown while pumping UI Automation releases for up to five seconds with COM and the reporter alive. A failed drain is fatal.
 
 ## Restart
+
+The isolated test-only `--crash-probe-dxui` invokes a contract failure through the installed hooks.
+Check the fatal exit code, one complete minidump and a matching marker before testing restart.
+Production launch rejects this probe.
 
 The next ordinary launch of the viewer claims the pending notice after its main window starts. It shows a localized prompt with the report path once. On a healthy interactive start, retain the newest ten RedMonitor reports by write time and preserve legacy reports and unrelated files. RedMonitor currently creates no sidecars.
 

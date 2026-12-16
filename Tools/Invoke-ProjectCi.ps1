@@ -119,7 +119,7 @@ $receipt = Get-Content $receipts[0].FullName -Raw | ConvertFrom-Json -AsHashtabl
 $requiredScenarios = @(
     'diagnostics-gate', 'scrollbar-model', 'document-model', 'local-crash-store',
     'client-contract', 'settings-contract', 'settings-watcher', 'settings-cold-recovery', 'installed-production-metadata',
-    'crash-probe-main', 'crash-probe-worker', 'crash-probe-watcher-allocation', 'crash-probe-layout-allocation', 'headless-crash-markers',
+    'crash-probe-main', 'crash-probe-worker', 'crash-probe-watcher-allocation', 'crash-probe-layout-allocation', 'crash-probe-dxui', 'headless-crash-markers',
     'failure-report-monitor', 'failure-report-client', 'failure-report-settings', 'failure-report-transport',
     'failure-report-viewer'
 )

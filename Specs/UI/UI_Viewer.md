@@ -13,6 +13,13 @@ The UI thread owns the top-level window through a `MonitorWindow` and its `wil::
 binds the instance supplied to `CreateWindowExW` and subsequent messages dispatch through it.
 `WM_NCDESTROY` drains posted payloads and detaches the instance and window handle.
 
+The top-level window forwards each `WM_SETTINGCHANGE` once to each attached toolbar and status child
+before refreshing the viewer theme. Each child retains the normal DxUi message path. The re-show test
+waits for actual render progress, dispatching child messages even when the frame pacer defers a paint.
+The chrome and scrollback self-test processes disable window ghosting before creating their windows so
+the real child hosts receive paints during long synchronous fixtures. Normal viewer launches retain
+Windows ghosting.
+
 **File > Open Settings File** opens the current viewer profile with the Windows file association. The viewer reports
 an open failure with the resolved path. Hidden harness runs verify the command label without opening an editor.
 

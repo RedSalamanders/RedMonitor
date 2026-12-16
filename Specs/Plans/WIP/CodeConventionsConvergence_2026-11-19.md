@@ -59,6 +59,13 @@ Planned-at commit: `0fbe8a7` (`RedSalamanders/RedMonitor` `main`).
   register's `<Product>.settings.json`: renaming it changes which file existing users read, so it moves with the S4
   settings migration of the [extraction plan](RedMonitorExtraction_2026-10-21.md), not here.
 
+## DxUi API 6 integration
+
+The viewer now targets the qualified API 6 library baseline. Review the [build](../../Build/Build_Consumption.md),
+[failure](../../Core/Core_CrashHandling.md) and [viewer](../../UI/UI_Viewer.md) contracts together. Retain the native
+matrix, busy UI Automation retirement, WARP and hardware re-show, device recovery, performance comparison and
+clean source and SDK package checks as application gates. The independent client header stays unchanged.
+
 ## Rows that wait
 
 - **H-05 Logging helpers** and **H-14 Posted-payload helper.** The owner's target is `DxUi::Debug` and `DxUi`'s

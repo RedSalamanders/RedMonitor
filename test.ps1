@@ -174,6 +174,7 @@ try{
             @{name='crash-probe-worker';exe='RedMonitor.exe';argument='--crash-probe-worker';crashRoot='worker';expectedExit=$crashExit},
             @{name='crash-probe-watcher-allocation';exe='RedMonitor.exe';argument='--crash-probe-watcher-allocation';crashRoot='watcher-allocation';expectedExit=0xE0524D01},
             @{name='crash-probe-layout-allocation';exe='RedMonitor.exe';argument='--crash-probe-layout-allocation';crashRoot='layout-allocation';expectedExit=0xE0524D01},
+            @{name='crash-probe-dxui';exe='RedMonitor.exe';argument='--crash-probe-dxui';crashRoot='dxui';expectedExit=0xE0445855},
             @{name='headless-crash-markers';exe='RedMonitor.exe';argument='--runtime-contract';preserveMarkers=$true})
     }
     if($asanProbe){$scenarios+=@{name='asan-detection';exe='AsanProbe.exe';argument='--detect';expectedAsan=$true}}

@@ -8,13 +8,14 @@ notice, before it is distributed.
 
 - **DxUi**, at the commit in [Dependencies/DxUi.lock.json](Dependencies/DxUi.lock.json), copyright (c) 2026
   RedSalamander, MIT. That revision compiles in WIL (below); toml++ 3.4.0, Mark Gillard, MIT; a math symbol table
-  derived from KaTeX 0.16.11, Khan Academy and contributors, MIT; rapidyaml 0.16.0, Joao Paulo Magalhaes, MIT, with
-  its bundled debugbreak (Scott Tsai, BSD 2-Clause) and fast_float (MIT) notices; tables generated from Unicode
+  derived from KaTeX 0.16.11, Khan Academy and contributors, MIT, libfyaml 0.9.4 (MIT) and its bundled
+  xxHash (BSD 2-Clause). It includes tables generated from Unicode
   17.0.0, copyright Unicode, Inc., Unicode License V3; and an HTML named-character table from the WHATWG snapshot of
   18 October 2026, copyright WHATWG (Apple, Google, Mozilla, Microsoft), BSD 3-Clause for code and CC BY 4.0. The
   package carries DxUi's license and notices as `DxUi-LICENSE.txt`, `DxUi-THIRD-PARTY-NOTICES.md` and
   `DxUi-licenses\`. The source-built package carries the full Unicode and WHATWG texts from the
-  locked DxUi revision in `DxUi-licenses/unicode.txt` and `DxUi-licenses/whatwg.txt`.
+  locked DxUi revision in `DxUi-licenses/Unicode-LICENSE.txt` and `DxUi-licenses/WHATWG-LICENSE.txt`. The two YAML backend
+  licenses are in `DxUi-licenses/libfyaml-LICENSE.txt` and `DxUi-licenses/libfyaml-xxHash-LICENSE.txt`.
 - **WIL** (Windows Implementation Libraries) 1.0.260126.7 or later, Microsoft Corporation, MIT, header-only. Its
   vcpkg copyright file ships as `wil-LICENSE.txt`.
 - **yyjson** 0.13.0 or later, YaoYuan, MIT, shipped as `yyjson.dll`. Its vcpkg copyright file ships as

@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-Checks that both vcpkg restores keep a complete vcpkg checkout, with an owned offline Git fixture and no native work.
+Checks offline vcpkg checkout behavior and the API 6 DxUi restore boundary without native work.
 .DESCRIPTION
 vcpkg extracts versioned ports with git read-tree and checkout-index in an environment that holds only
 GIT_INDEX_FILE, so it can never fetch an object a partial clone left on the server. A file:// fixture repository
-stands in for microsoft/vcpkg. Build/VcpkgToolCheckout.psm1, which prepares the pinned DxUi installer's checkout,
+stands in for microsoft/vcpkg. Build/VcpkgToolCheckout.psm1, retained for earlier installers,
 runs for real: fresh, repeated, completing the partial shallow checkout earlier installers left, and refusing a
 foreign origin. Each prepared checkout then extracts an older tree in that stripped environment with lazy fetch
 disabled, as vcpkg does. The engine checkout runs against the same offline registry. Both installer call paths are checked. The run is retained below
@@ -90,7 +90,7 @@ Initialize-VcpkgToolCheckout -ToolIdentityPath $identity -ToolRoot $fresh
 Require (Test-Prepared $fresh) 'Repeating the preparation changed the checkout.'
 Require (Test-StrippedExtraction $fresh $olderTree 'fresh') 'A fresh checkout cannot extract an older tree offline.'
 
-# What the pinned DxUi installer and earlier versions of vcpkg-install.ps1 leave: partial, shallow, at the pin.
+# Recreate the partial, shallow checkout left by earlier installers.
 $partial=Join-Path $run 'partial/vcpkg-tool'
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $partial))
 Git $run @('clone','-q','-c','core.longpaths=true','--filter=blob:none',$url,$partial)|Out-Null
@@ -126,9 +126,26 @@ $bootstrap=$installer.IndexOf('Initialize-CiVcpkgExecutable -ProjectRoot $repoRo
 $install=$installer.IndexOf('Get-CiVcpkgManifestInstallArguments -ProjectRoot $repoRoot',[StringComparison]::Ordinal)
 Require ($checkout -ge 0 -and $bootstrap -gt $checkout -and $install -gt $bootstrap) 'The application installer must use pinned checkout, bootstrap and manifest helpers in order.'
 $restore=[IO.File]::ReadAllText((Join-Path $root 'restore-dxui.ps1'))
-$prepare=$restore.IndexOf("Initialize-VcpkgToolCheckout -ToolIdentityPath (Join-Path `$source 'vcpkg-tool.json') -ToolRoot (Join-Path `$output 'vcpkg-tool')",[StringComparison]::Ordinal)
+$validate=$restore.IndexOf("& (Join-Path `$source 'Tools/validate_consumer.ps1')",[StringComparison]::Ordinal)
 $pinnedInstaller=$restore.IndexOf("& (Join-Path `$source 'vcpkg-install.ps1') -Platform `$Platform -OutputRoot `$output",[StringComparison]::Ordinal)
-Require ($prepare -ge 0 -and $pinnedInstaller -gt $prepare) 'restore-dxui.ps1 must prepare the complete checkout before the pinned DxUi installer runs.'
+Require ($validate -ge 0 -and $pinnedInstaller -gt $validate -and -not $restore.Contains('Initialize-VcpkgToolCheckout')) 'Validate the source before invoking its API 6 installer without a second checkout owner.'
+
+# Exercise the real lock guard, stopping at an offline stand-in for the producer validator.
+$consumer=Join-Path $run 'consumer'
+[void][IO.Directory]::CreateDirectory((Join-Path $consumer 'Dependencies'))
+$copy=Join-Path $consumer 'restore-dxui.ps1'
+Copy-Item -LiteralPath (Join-Path $root 'restore-dxui.ps1') -Destination $copy
+$lock=Get-Content -LiteralPath (Join-Path $root 'Dependencies/DxUi.lock.json') -Raw | ConvertFrom-Json
+Require ($lock.apiRevision -eq 6) 'The application requires a DxUi API 6 lock.'
+$toolPath=Join-Path $consumer ".build/dependencies/DxUi/source/$($lock.commit)/Tools"
+[void][IO.Directory]::CreateDirectory($toolPath)
+[IO.File]::WriteAllText((Join-Path $toolPath 'validate_consumer.ps1'),"param(`$DxUiRoot,`$LockFile) throw 'Reached the offline producer validator.'")
+foreach($revision in 4,5,7,6){
+    $lock.apiRevision=$revision
+    [IO.File]::WriteAllText((Join-Path $consumer 'Dependencies/DxUi.lock.json'),($lock|ConvertTo-Json))
+    $expected=if($revision -eq 6){'Reached the offline producer validator'}else{'Invalid exact DxUi API-6 lock'}
+    Refuses { & $copy -Platform x64 } $expected
+}
 
 # The module is shared text that Windows PowerShell 5.1 hosts may load.
 $module=Join-Path $root 'Build/VcpkgToolCheckout.psm1'

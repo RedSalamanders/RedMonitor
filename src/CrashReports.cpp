@@ -110,10 +110,10 @@ void PublishMarker(const wchar_t* dump) noexcept
         (void)DeleteFileW(temporary);
 }
 
-void WriteReport(EXCEPTION_POINTERS* exception) noexcept
+HRESULT WriteReport(EXCEPTION_POINTERS* exception) noexcept
 {
     if (! g_writeDump)
-        return;
+        return E_FAIL;
 
     const DWORD thread = GetCurrentThreadId();
     const LONG owner   = InterlockedCompareExchange(&g_ownerThread, static_cast<LONG>(thread), 0);
@@ -121,7 +121,7 @@ void WriteReport(EXCEPTION_POINTERS* exception) noexcept
     {
         if (owner != static_cast<LONG>(thread))
             (void)WaitForSingleObject(g_dumpFinished.get(), 10000);
-        return;
+        return E_FAIL;
     }
     const auto finished = wil::scope_exit([]() noexcept { (void)SetEvent(g_dumpFinished.get()); });
 
@@ -129,7 +129,7 @@ void WriteReport(EXCEPTION_POINTERS* exception) noexcept
     GetSystemTime(&time);
     FILETIME created{}, exited{}, kernel{}, user{};
     if (! GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
-        return;
+        return E_FAIL;
     ULARGE_INTEGER stamp{};
     stamp.LowPart  = created.dwLowDateTime;
     stamp.HighPart = created.dwHighDateTime;
@@ -148,21 +148,22 @@ void WriteReport(EXCEPTION_POINTERS* exception) noexcept
                                 static_cast<unsigned>(time.wSecond),
                                 GetCurrentProcessId(),
                                 stamp.QuadPart)))
-        return;
+        return E_FAIL;
 
     wil::unique_hfile file(CreateFileW(dump, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (! file)
-        return;
+        return E_FAIL;
 
     MINIDUMP_EXCEPTION_INFORMATION info{thread, exception, FALSE};
     if (! g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), file.get(), MiniDumpNormal, exception ? &info : nullptr, nullptr, nullptr) ||
         ! FlushFileBuffers(file.get()))
     {
         (void)MarkForRemoval(file.get());
-        return;
+        return E_FAIL;
     }
     file.reset();
     PublishMarker(dump);
+    return S_OK;
 }
 
 [[noreturn]] void Fatal(DWORD code) noexcept
@@ -255,9 +256,14 @@ HRESULT Install(const std::filesystem::path& directory)
     return S_OK;
 }
 
+HRESULT WriteFatalDump(EXCEPTION_POINTERS* exception) noexcept
+{
+    return WriteReport(exception);
+}
+
 LONG WINAPI HandleException(EXCEPTION_POINTERS* exception) noexcept
 {
-    WriteReport(exception);
+    (void)WriteReport(exception);
     const DWORD code = exception && exception->ExceptionRecord ? exception->ExceptionRecord->ExceptionCode : ERROR_UNHANDLED_EXCEPTION;
     TerminateProcess(GetCurrentProcess(), code);
     return EXCEPTION_EXECUTE_HANDLER;
