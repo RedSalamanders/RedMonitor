@@ -32,7 +32,7 @@ foreach($phase in @('Static','ReleaseTestBuild','ReleaseTest','Production','Qual
         & $stage $phase $configuration $platform $available $fixture $probe
         $eligible=$configuration -ceq 'Release' -and $phase -cin @('ReleaseTestBuild','Production')
         if($probe.prepares -ne [int]$eligible -or $probe.imports -ne [int]$eligible){throw "Wrong SDK preparation role/profile: $phase/$configuration/$platform"}
-        if($eligible -and ($probe.source -cne 'f2e328a0a26a18ca66bf4b2aea77bf010c9515e1' -or $probe.api -ne 4)){throw 'Adapter changed its actual lock.'}
+        if($eligible -and ($probe.source -cne 'f967fdff5210147a8a6ee5401da58198cd3f18f4' -or $probe.api -ne 6)){throw 'Adapter changed its actual lock.'}
         $expectedCommands=if($phase -ceq 'Production'){2}elseif($phase -cin @('ReleaseTestBuild','Qualification')){1}else{0}
         if($probe.commands.Count -ne $expectedCommands){throw 'Build/package command coverage changed.'}
         foreach($command in $probe.commands){

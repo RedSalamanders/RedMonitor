@@ -46,7 +46,15 @@ if($Configuration -eq 'ASan Debug'){
     $runtimes|Copy-Item -Destination $stage
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE.txt') -Destination $stage
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.md') -Destination $stage
+# Preserve the exact source records referenced by the product notice in both package recipes.
+$records=New-Item -ItemType Directory -Path (Join-Path $stage 'Dependencies')
+foreach($record in 'Dependencies/DxUi.lock.json','Specs/SourceImport/source-origin.json'){
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $record) -Destination $records.FullName
+}
+$notices=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.md'))
+$notices=$notices.Replace('(Specs/SourceImport/source-origin.json)','(Dependencies/source-origin.json)')
+$notices=$notices.Replace('(Specs/Themes/THIRD-PARTY-NOTICES.md)','(Themes/THIRD-PARTY-NOTICES.md)')
+[IO.File]::WriteAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.md'),$notices)
 $dxuiPin=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Dependencies/DxUi.lock.json') -Raw|ConvertFrom-Json
 $knownSdkRecipes=@('PinnedReleaseSdkV1','PinnedQualifiedReleaseSdkV2')
 if($receipt.PSObject.Properties.Name -contains 'dxuiRecipe' -and $receipt.dxuiRecipe.recipe -cnotin (@('PinnedSource')+$knownSdkRecipes)){throw 'Unsupported build dependency recipe; rebuild through a reviewed reader.'}
@@ -61,7 +69,6 @@ if($usedSdk){
     try{
         if($sdk.Evidence.inputKey -cne $receipt.dxuiRecipe.inputKey -or $sdk.Evidence.manifestSha256 -cne $receipt.dxuiRecipe.manifestSha256){throw 'Package SDK differs from the actual build dependency.'}
         Copy-Item -LiteralPath (Join-Path $sdk.SdkRoot 'licenses/LICENSE.txt') -Destination (Join-Path $stage 'DxUi-LICENSE.txt')
-        Copy-Item -LiteralPath (Join-Path $sdk.SdkRoot 'licenses/THIRD-PARTY-NOTICES.md') -Destination (Join-Path $stage 'DxUi-THIRD-PARTY-NOTICES.md')
         Copy-Item -LiteralPath (Join-Path $sdk.SdkRoot 'licenses') -Destination (Join-Path $stage 'DxUi-licenses') -Recurse
     }catch{$noticeFailure=$_;throw}
     finally{
@@ -69,30 +76,42 @@ if($usedSdk){
     }
 }else{
     $dxuiSource = Join-Path $PSScriptRoot ".build/dependencies/DxUi/source/$($dxuiPin.commit)"
-    $noticeFiles = [ordered]@{
-        'DxUi-LICENSE.txt'                    = 'LICENSE.txt'
-        'DxUi-THIRD-PARTY-NOTICES.md'          = 'THIRD-PARTY-NOTICES.md'
-        'DxUi-licenses/katex.txt'             = 'docs/licenses/katex.txt'
-        'DxUi-licenses/rapidyaml.txt'         = 'docs/licenses/rapidyaml.txt'
-        'DxUi-licenses/rapidyaml-bundled.txt' = 'docs/licenses/rapidyaml-bundled.txt'
-        'DxUi-licenses/tomlplusplus.txt'      = 'docs/licenses/tomlplusplus.txt'
-        'DxUi-licenses/unicode.txt'           = 'ThirdParty/Unicode/17.0.0/LICENSE.txt'
-        'DxUi-licenses/whatwg.txt'             = 'ThirdParty/Markdown/whatwg-2026-10-18/LICENSE.txt'
-    }
     $sourceCommit = & git -C $dxuiSource rev-parse HEAD
-    if ($LASTEXITCODE -ne 0 -or $sourceCommit -cne $dxuiPin.commit) {
-        throw "The DxUi notice checkout does not match the production pin $($dxuiPin.commit)."
+    if ($LASTEXITCODE -ne 0 -or $sourceCommit -cne $dxuiPin.commit) { throw 'DxUi notice checkout differs from the production pin.' }
+    $noticeChanges = & git -C $dxuiSource status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -ne 0 -or $noticeChanges) { throw 'The pinned DxUi source must be clean to stage notices.' }
+    $identity = Get-Content -LiteralPath (Join-Path $PSScriptRoot ".build/dependencies/DxUi/DxUi.identity.$Platform.json") -Raw | ConvertFrom-Json
+    if ($identity.Fingerprint -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid DxUi restore fingerprint.' }
+    $outputPrefix = $identity.Fingerprint.Substring(0,16)
+    $dxuiOutput = Assert-RedMonitorOutputPath (Join-Path $PSScriptRoot ".build/dependencies/DxUi/$outputPrefix")
+    if ([IO.File]::ReadAllText((Join-Path $dxuiOutput 'RedMonitor.restore-fingerprint.txt')).Trim() -cne $identity.Fingerprint) {
+        throw 'DxUi restore output does not match the recorded fingerprint.'
     }
-    $noticeChanges = & git -C $dxuiSource status --porcelain --untracked-files=no -- @($noticeFiles.Values)
-    if ($LASTEXITCODE -ne 0 -or $noticeChanges) {
-        throw "The pinned DxUi notices contain local changes under $dxuiSource."
+    $triplet = if ($Platform -eq 'ARM64') { 'arm64-windows' } else { 'x64-windows' }
+    # The producer owns the complete component inventory, matching bytes and offline notice links.
+    Import-Module (Join-Path $dxuiSource 'Tools/SdkNotices.psm1') -Force
+    $noticeArgs = @{
+        Root = $dxuiSource
+        SourceCommit = $dxuiPin.commit
+        InstalledRoot = (Join-Path $dxuiOutput "vcpkg_installed/$Platform/$triplet")
+        Stage = (Join-Path $root 'notice-projection')
     }
-    # The package receipt verifies the staged bytes after clean extraction.
-    New-Item -ItemType Directory -Path (Join-Path $stage 'DxUi-licenses') | Out-Null
-    foreach ($name in $noticeFiles.Keys) {
-        Copy-Item -LiteralPath (Join-Path $dxuiSource $noticeFiles[$name]) -Destination (Join-Path $stage $name) -ErrorAction Stop
+    Copy-DxUiSdkNotices @noticeArgs
+    $null = Assert-DxUiSdkNotices @noticeArgs
+    $licenses = Join-Path $noticeArgs.Stage 'licenses'
+    Copy-Item -LiteralPath $licenses -Destination (Join-Path $stage 'DxUi-licenses') -Recurse
+    Copy-Item -LiteralPath (Join-Path $licenses 'LICENSE.txt') -Destination (Join-Path $stage 'DxUi-LICENSE.txt')
+}
+# The SDK index is relative to the license directory. Keep the conventional root copy browsable as well.
+$licenseRoot = Join-Path $stage 'DxUi-licenses'
+$index = [IO.File]::ReadAllText((Join-Path $licenseRoot 'THIRD-PARTY-NOTICES.md'))
+foreach ($file in 'libfyaml-LICENSE.txt','libfyaml-xxHash-LICENSE.txt') {
+    if (-not (Test-Path -LiteralPath (Join-Path $licenseRoot $file) -PathType Leaf) -or -not $index.Contains("]($file)")) {
+        throw "The packaged DxUi notice payload is missing $file or its link."
     }
 }
+$rootIndex = $index -creplace '\]\((?![a-zA-Z][a-zA-Z0-9+.-]*:|#)([^\s)]+)\)', '](DxUi-licenses/$1)'
+[IO.File]::WriteAllText((Join-Path $stage 'DxUi-THIRD-PARTY-NOTICES.md'), $rootIndex)
 if($Configuration -eq 'Release'){
     Import-Module (Join-Path $PSScriptRoot 'Tools/VisualStudio.psm1') -Force
     $installation=Get-RedMonitorVisualStudioInstallation
@@ -126,6 +145,18 @@ try {
     Expand-Archive -LiteralPath $zip -DestinationPath $extracted
     foreach($file in $packageFiles){
         if((Get-FileHash -LiteralPath (Join-Path $extracted $file.path)).Hash -cne $file.sha256){throw "Package extraction changed $($file.path)"}
+    }
+    foreach($notice in 'THIRD-PARTY-NOTICES.md','DxUi-THIRD-PARTY-NOTICES.md','DxUi-licenses/THIRD-PARTY-NOTICES.md'){
+        $page=Join-Path $extracted $notice
+        $links=[regex]::Matches([IO.File]::ReadAllText($page),'\]\((?![a-zA-Z][a-zA-Z0-9+.-]*:|#)([^\s)]+)\)')
+        foreach($link in $links){
+            $relative=$link.Groups[1].Value
+            $destination=[IO.Path]::GetFullPath($relative,(Split-Path -Parent $page))
+            if(-not $destination.StartsWith($extracted+'\',[StringComparison]::OrdinalIgnoreCase) -or
+                -not (Test-Path -LiteralPath $destination -PathType Leaf)){
+                throw "Broken local notice link in $notice to $relative"
+            }
+        }
     }
     if(Test-Path -LiteralPath (Join-Path $extracted 'Common.dll')){
         throw 'Standalone package contains a legacy shared DLL.'

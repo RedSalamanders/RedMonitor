@@ -16,10 +16,10 @@ with `git read-tree` and `git checkout-index` in an environment that holds only 
 cannot fetch an object a partial clone left on the server ("Could not resolve host: github.com").
 `vcpkg-install.ps1` uses the pinned CI engine to prepare the complete clone and
 manifest arguments. It fetches the pinned commit without `--depth` only when it is
-missing, and completes an earlier partial checkout in place. The pinned DxUi installer still makes a
-partial clone, so `restore-dxui.ps1` first prepares its `<output>/vcpkg-tool` as a complete checkout at
-the commit that DxUi's `vcpkg-tool.json` names (`Build/VcpkgToolCheckout.psm1`), which that installer
-then reuses.
+missing, and completes an earlier partial checkout in place. The locked API 6 DxUi installer owns the
+complete checkout in its private fingerprinted output tree. The standalone client SDK remains API 1.
+Source packages carry the locked libfyaml and bundled xxHash licenses along with DxUi's remaining notices.
+SDK packages keep the complete license directory belonging to the verified build input.
 
 The selected app package include directory is an `ExternalIncludePath` MSBuild property,
 so the actual compiler classifies vcpkg headers as external in both viewer and support

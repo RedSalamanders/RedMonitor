@@ -33,6 +33,7 @@ inline void PrepareOwnedWorker() noexcept
 
 [[nodiscard]] std::filesystem::path LocalDirectory();
 [[nodiscard]] HRESULT Install(const std::filesystem::path& directory);
+[[nodiscard]] HRESULT WriteFatalDump(EXCEPTION_POINTERS* exception) noexcept;
 LONG WINAPI HandleException(EXCEPTION_POINTERS* exception) noexcept;
 void RetainRecent(const std::filesystem::path& directory);
 [[nodiscard]] std::optional<std::filesystem::path> TakePendingNotice(const std::filesystem::path& directory, bool interactive);

@@ -36,6 +36,9 @@
 #endif
 #include <windows.h>
 
+#include <objbase.h>
+
+#include <UIAutomation.h>
 #include <bcrypt.h>
 #include <commdlg.h>
 #include <d2d1.h>
@@ -45,6 +48,7 @@
 #pragma comment(lib, "Bcrypt.lib")
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "Shcore.lib")
+#pragma comment(lib, "Uiautomationcore.lib")
 
 #pragma warning(push)
 // WIL: C4625 (copy ctor deleted), C4626 (copy assign deleted), C5026 (move ctor deleted), C5027 (move assign deleted)
@@ -79,6 +83,7 @@
 #include "WindowSizing.h"
 #include "resource.h"
 #include <DxUi/DxUi.h>
+#include <DxUi/Failure.h>
 
 #if defined(ENABLE_TESTS)
 #include "TestSupport.Tests.Runner.h"
@@ -94,8 +99,9 @@ wil::unique_hwnd g_hColorView; // ColorTextView window handle
 bool g_forceWarpRendering = false;
 wil::unique_hwnd g_hToolbar;   // Toolbar window handle
 wil::unique_hwnd g_hStatusBar; // Status bar window handle
-DxUi::WindowHost g_toolbarDxHost;
-DxUi::WindowHost g_statusDxHost;
+// Engaged only while the UI thread owns both COM and the DxUi process hooks.
+std::optional<DxUi::WindowHost> g_toolbarDxHost;
+std::optional<DxUi::WindowHost> g_statusDxHost;
 bool g_showIds            = true;  // Show Process/Thread IDs in output
 bool g_alwaysOnTop        = false; // Main window always-on-top flag
 bool g_toolbarVisible     = true;  // Toolbar visibility (menu state)
@@ -2016,8 +2022,8 @@ void ApplyMonitorTheme(HWND mainWindow) noexcept
     g_colorView.SetTheme(theme.textView);
 
     const ThemePalette palette = MakeMonitorDxPalette(theme);
-    g_toolbarDxHost.SetTheme(palette);
-    g_statusDxHost.SetTheme(palette);
+    g_toolbarDxHost.value().SetTheme(palette);
+    g_statusDxHost.value().SetTheme(palette);
     if (g_statusStrip)
     {
         const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(theme.compactMode);
@@ -2372,6 +2378,11 @@ void PersistMonitorSettings() noexcept
     }
 }
 
+#if defined(ENABLE_TESTS)
+static unsigned g_toolbarSettingsMessages{};
+static unsigned g_statusSettingsMessages{};
+#endif
+
 LRESULT CALLBACK DxHostWndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     auto* host = reinterpret_cast<WindowHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -2395,6 +2406,15 @@ LRESULT CALLBACK DxHostWndProcThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     bool handled         = false;
     const LRESULT result = host->HandleMessage(hwnd, msg, wp, lp, handled);
+#if defined(ENABLE_TESTS)
+    if (msg == WM_SETTINGCHANGE)
+    {
+        if (hwnd == g_hToolbar.get())
+            ++g_toolbarSettingsMessages;
+        if (hwnd == g_hStatusBar.get())
+            ++g_statusSettingsMessages;
+    }
+#endif
     if (msg == WM_NCDESTROY)
     {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -2509,9 +2529,9 @@ void LayoutToolbarControls() noexcept
 
     RECT client{};
     GetClientRect(g_hToolbar.get(), &client);
-    const float widthDip               = g_toolbarDxHost.PixelsToDip(static_cast<float>((std::max)(0L, client.right - client.left)));
-    const float heightDip              = g_toolbarDxHost.PixelsToDip(static_cast<float>((std::max)(0L, client.bottom - client.top)));
-    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_toolbarDxHost.GetTheme().density == DxUi::Density::Compact);
+    const float widthDip               = g_toolbarDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, client.right - client.left)));
+    const float heightDip              = g_toolbarDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, client.bottom - client.top)));
+    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_toolbarDxHost.value().GetTheme().density == DxUi::Density::Compact);
     g_toolbarRoot->SetBounds(D2D1::RectF(0.0f, 0.0f, widthDip, heightDip));
 
     const float topDip    = (std::max)(0.0f, (heightDip - metrics.toolbarButtonHeightDip) * 0.5f);
@@ -2566,12 +2586,13 @@ void CreateToolbarHost(HWND hWnd)
     }
 
     g_hToolbar.reset(CreateWindowExW(
-        0, kDxHostClassName, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, hWnd, nullptr, g_hInstance, &g_toolbarDxHost));
+        0, kDxHostClassName, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, hWnd, nullptr, g_hInstance, &g_toolbarDxHost.value()));
     if (! g_hToolbar)
     {
         return;
     }
 
+    const DxUi::Failure::Scope construction;
     auto root     = std::make_unique<Toolbar>();
     g_toolbarRoot = root.get();
 
@@ -2600,9 +2621,9 @@ void CreateToolbarHost(HWND hWnd)
     g_toolbarShowIdsToggle->SetOnToggled([hWnd](bool /*checked*/) { SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDM_OPTION_ID, 0), 0); });
     g_toolbarShowIdsToggle->SetChecked(g_showIds);
 
-    g_toolbarDxHost.SetRoot(std::move(root));
+    g_toolbarDxHost.value().SetRoot(std::move(root));
     LayoutToolbarControls();
-    static_cast<void>(g_toolbarDxHost.PrimeForShow());
+    static_cast<void>(g_toolbarDxHost.value().PrimeForShow());
 }
 
 void CreateStatusStripHost(HWND hWnd)
@@ -2618,15 +2639,16 @@ void CreateStatusStripHost(HWND hWnd)
     }
 
     g_hStatusBar.reset(CreateWindowExW(
-        0, kDxHostClassName, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, hWnd, nullptr, g_hInstance, &g_statusDxHost));
+        0, kDxHostClassName, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, hWnd, nullptr, g_hInstance, &g_statusDxHost.value()));
     if (! g_hStatusBar)
     {
         return;
     }
 
+    const DxUi::Failure::Scope construction;
     auto strip                         = std::make_unique<StatusStrip>();
     g_statusStrip                      = strip.get();
-    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_statusDxHost.GetTheme().density == DxUi::Density::Compact);
+    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_statusDxHost.value().GetTheme().density == DxUi::Density::Compact);
     g_statusStrip->SetSections({
         StatusStrip::Section{.text = {}, .widthDip = metrics.statusAutoWidthDip},
         StatusStrip::Section{.text = {}, .widthDip = metrics.statusFilterWidthDip},
@@ -2634,8 +2656,8 @@ void CreateStatusStripHost(HWND hWnd)
         StatusStrip::Section{.text = {}, .widthDip = metrics.statusTotalWidthDip},
         StatusStrip::Section{.text = {}, .widthDip = 0.0f},
     });
-    g_statusDxHost.SetRoot(std::move(strip));
-    static_cast<void>(g_statusDxHost.PrimeForShow());
+    g_statusDxHost.value().SetRoot(std::move(strip));
+    static_cast<void>(g_statusDxHost.value().PrimeForShow());
 }
 
 void RequestMonitorFileOpenCancellation() noexcept
@@ -3141,7 +3163,7 @@ void AdjustLayout(HWND hWnd)
     RECT clientRect{};
     GetClientRect(hWnd, &clientRect);
 
-    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_toolbarDxHost.GetTheme().density == DxUi::Density::Compact);
+    const MonitorChromeMetrics metrics = ResolveMonitorChromeMetrics(g_toolbarDxHost.value().GetTheme().density == DxUi::Density::Compact);
     const int toolbarHeight            = (g_hToolbar && g_toolbarVisible) ? DipsToPx(hWnd, static_cast<int>(std::lround(metrics.toolbarHeightDip))) : 0;
     const int statusBarHeight          = g_hStatusBar ? DipsToPx(hWnd, static_cast<int>(std::lround(metrics.statusStripHeightDip))) : 0;
     const bool toolbarWindowVisible    = g_hToolbar && g_toolbarVisible;
@@ -3282,6 +3304,43 @@ void UpdateStatusBar()
 }
 
 #if defined(ENABLE_TESTS)
+bool WaitForChromeFrame(const wil::unique_hwnd& owner, const DxUi::WindowHost& host, uint64_t previous) noexcept
+{
+    const HWND window = owner.get();
+    if (! window)
+        return false;
+    if (host.DebugGetRenderCount() > previous)
+        return true;
+    if (! RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_NOCHILDREN))
+        return false;
+    // A validated WM_PAINT may defer the draw to the frame pacer's registered message.
+    // Dispatch only this child, leaving parent commands and the rest of the fixture alone.
+    const ULONGLONG start         = GetTickCount64();
+    constexpr ULONGLONG timeoutMs = 5000u;
+    while (owner.get() == window && host.DebugGetRenderCount() == previous)
+    {
+        const auto elapsed = GetTickCount64() - start;
+        if (elapsed >= timeoutMs)
+            return false;
+        MSG message{};
+        if (PeekMessageW(&message, window, 0, 0, PM_REMOVE))
+        {
+            if (message.message == WM_QUIT)
+            {
+                PostQuitMessage(static_cast<int>(message.wParam));
+                return false;
+            }
+            DispatchMessageW(&message);
+            continue;
+        }
+        // PeekMessage has inspected the queue. Wait only for new work, so queued messages for other
+        // windows cannot turn the wait into a spin.
+        if (MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(timeoutMs - elapsed), QS_ALLINPUT, 0) == WAIT_FAILED)
+            return false;
+    }
+    return owner.get() == window && host.DebugGetRenderCount() > previous;
+}
+
 bool DispatchMonitorFixturePaint(HWND window) noexcept
 {
     if (! window || ! ::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_NOCHILDREN))
@@ -3583,22 +3642,31 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
     UpdateStatusBar();
     RedrawMonitorChrome(hWnd);
 
+    const bool toolbarReady = WaitForChromeFrame(g_hToolbar, g_toolbarDxHost.value(), 0u);
+    const bool statusReady  = WaitForChromeFrame(g_hStatusBar, g_statusDxHost.value(), 0u);
     Debug::Perf::EmitDurationUs(L"monitor.ui.chrome_ready_us",
                                 Debug::Perf::ElapsedUs(scenarioStarted),
-                                g_toolbarDxHost.DebugGetRenderCount(),
-                                g_statusDxHost.DebugGetRenderCount(),
+                                g_toolbarDxHost.value().DebugGetRenderCount(),
+                                g_statusDxHost.value().DebugGetRenderCount(),
                                 S_OK);
 
     bool passed = true;
     passed &= require(L"toolbar host created", g_hToolbar && ::IsWindow(g_hToolbar.get()));
     passed &= require(L"status host created", g_hStatusBar && ::IsWindow(g_hStatusBar.get()));
     passed &= require(L"toolbar host visible", g_hToolbar && ::IsWindowVisible(g_hToolbar.get()));
-    passed &= require(L"toolbar root type", dynamic_cast<Toolbar*>(g_toolbarDxHost.GetRoot()) == g_toolbarRoot);
-    passed &= require(L"status root type", dynamic_cast<StatusStrip*>(g_statusDxHost.GetRoot()) == g_statusStrip);
-    passed &= require(L"toolbar rendered", g_toolbarDxHost.DebugGetRenderCount() > 0u);
-    passed &= require(L"status rendered", g_statusDxHost.DebugGetRenderCount() > 0u);
-    passed &= require(L"toolbar present failures", g_toolbarDxHost.DebugGetPresentFailureCount() == 0u);
-    passed &= require(L"status present failures", g_statusDxHost.DebugGetPresentFailureCount() == 0u);
+    passed &= require(L"toolbar root type", dynamic_cast<Toolbar*>(g_toolbarDxHost.value().GetRoot()) == g_toolbarRoot);
+    passed &= require(L"status root type", dynamic_cast<StatusStrip*>(g_statusDxHost.value().GetRoot()) == g_statusStrip);
+    passed &= require(L"toolbar rendered", toolbarReady);
+    passed &= require(L"status rendered", statusReady);
+    passed &= require(L"toolbar present failures", g_toolbarDxHost.value().DebugGetPresentFailureCount() == 0u);
+    passed &= require(L"status present failures", g_statusDxHost.value().DebugGetPresentFailureCount() == 0u);
+#if defined(ENABLE_TESTS)
+    const unsigned toolbarSettingsBefore = g_toolbarSettingsMessages;
+    const unsigned statusSettingsBefore  = g_statusSettingsMessages;
+    SendMessageW(hWnd, WM_SETTINGCHANGE, SPI_SETMOUSEHOVERTIME, 0);
+    passed &= require(L"live settings reach toolbar exactly once", g_toolbarSettingsMessages == toolbarSettingsBefore + 1u);
+    passed &= require(L"live settings reach status exactly once", g_statusSettingsMessages == statusSettingsBefore + 1u);
+#endif
     passed &= require(L"toolbar new label", g_toolbarNewButton && ! g_toolbarNewButton->GetText().empty());
     passed &= require(L"toolbar open label", g_toolbarOpenButton && ! g_toolbarOpenButton->GetText().empty());
     passed &= require(L"toolbar save label", g_toolbarSaveButton && ! g_toolbarSaveButton->GetText().empty());
@@ -3813,9 +3881,9 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
         GetClientRect(g_hToolbar.get(), &baselineToolbarRect);
         GetClientRect(g_hStatusBar.get(), &baselineStatusRect);
         const float baselineToolbarHeightDip =
-            g_toolbarDxHost.PixelsToDip(static_cast<float>((std::max)(0L, baselineToolbarRect.bottom - baselineToolbarRect.top)));
+            g_toolbarDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, baselineToolbarRect.bottom - baselineToolbarRect.top)));
         const float baselineStatusHeightDip =
-            g_statusDxHost.PixelsToDip(static_cast<float>((std::max)(0L, baselineStatusRect.bottom - baselineStatusRect.top)));
+            g_statusDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, baselineStatusRect.bottom - baselineStatusRect.top)));
 
         const auto compactAppliedStarted       = std::chrono::steady_clock::now();
         Common::Settings::UiSettings compactUi = g_settings.ui.value_or(Common::Settings::UiSettings{});
@@ -3831,14 +3899,15 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
         GetClientRect(g_hToolbar.get(), &compactToolbarRect);
         GetClientRect(g_hStatusBar.get(), &compactStatusRect);
         const float compactToolbarHeightDip =
-            g_toolbarDxHost.PixelsToDip(static_cast<float>((std::max)(0L, compactToolbarRect.bottom - compactToolbarRect.top)));
-        const float compactStatusHeightDip = g_statusDxHost.PixelsToDip(static_cast<float>((std::max)(0L, compactStatusRect.bottom - compactStatusRect.top)));
-        const auto appliedBackdrop         = Common::WindowBackdrop::TryGetAppliedWindowBackdropKind(hWnd);
+            g_toolbarDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, compactToolbarRect.bottom - compactToolbarRect.top)));
+        const float compactStatusHeightDip =
+            g_statusDxHost.value().PixelsToDip(static_cast<float>((std::max)(0L, compactStatusRect.bottom - compactStatusRect.top)));
+        const auto appliedBackdrop = Common::WindowBackdrop::TryGetAppliedWindowBackdropKind(hWnd);
 
-        passed &= require(L"toolbar compact density", g_toolbarDxHost.GetTheme().density == DxUi::Density::Compact);
-        passed &= require(L"status compact density", g_statusDxHost.GetTheme().density == DxUi::Density::Compact);
-        passed &= require(L"toolbar reduced motion override", g_toolbarDxHost.GetTheme().reducedMotion);
-        passed &= require(L"status reduced motion override", g_statusDxHost.GetTheme().reducedMotion);
+        passed &= require(L"toolbar compact density", g_toolbarDxHost.value().GetTheme().density == DxUi::Density::Compact);
+        passed &= require(L"status compact density", g_statusDxHost.value().GetTheme().density == DxUi::Density::Compact);
+        passed &= require(L"toolbar reduced motion override", g_toolbarDxHost.value().GetTheme().reducedMotion);
+        passed &= require(L"status reduced motion override", g_statusDxHost.value().GetTheme().reducedMotion);
         passed &= require(L"toolbar compact height shrinks",
                           compactToolbarHeightDip < baselineToolbarHeightDip,
                           std::format(L"baseline={} compact={}", baselineToolbarHeightDip, compactToolbarHeightDip));
@@ -3854,21 +3923,21 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
                                     static_cast<uint64_t>(std::lround(compactStatusHeightDip * 100.0f)),
                                     S_OK);
 
-        const uint64_t toolbarRenderBefore = g_toolbarDxHost.DebugGetRenderCount();
+        const uint64_t toolbarRenderBefore = g_toolbarDxHost.value().DebugGetRenderCount();
         const auto toolbarToggleStarted    = std::chrono::steady_clock::now();
         ::SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDM_VIEW_TOOLBAR, 0), 0);
         passed &= require(L"toolbar hides via command", g_hToolbar && ! ::IsWindowVisible(g_hToolbar.get()));
         ::SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDM_VIEW_TOOLBAR, 0), 0);
         RedrawMonitorChrome(hWnd);
-        if (g_hToolbar && g_toolbarDxHost.DebugGetRenderCount() == toolbarRenderBefore)
+        if (g_hToolbar && g_toolbarDxHost.value().DebugGetRenderCount() == toolbarRenderBefore)
         {
-            static_cast<void>(DispatchMonitorFixturePaint(g_hToolbar.get()));
+            passed &= require(L"toolbar completes paced paint", WaitForChromeFrame(g_hToolbar, g_toolbarDxHost.value(), toolbarRenderBefore));
         }
         passed &= require(L"toolbar re-shows via command", g_hToolbar && ::IsWindowVisible(g_hToolbar.get()));
-        passed &= require(L"toolbar rerenders after re-show", g_toolbarDxHost.DebugGetRenderCount() > toolbarRenderBefore);
+        passed &= require(L"toolbar rerenders after re-show", g_toolbarDxHost.value().DebugGetRenderCount() > toolbarRenderBefore);
         Debug::Perf::EmitDurationUs(L"monitor.ui.toolbar_toggle_us",
                                     Debug::Perf::ElapsedUs(toolbarToggleStarted),
-                                    g_toolbarDxHost.DebugGetRenderCount() - toolbarRenderBefore,
+                                    g_toolbarDxHost.value().DebugGetRenderCount() - toolbarRenderBefore,
                                     0u,
                                     S_OK);
 
@@ -4013,10 +4082,10 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
         }
     }
 
-    Debug::Perf::EmitValue(L"monitor.ui.toolbar_render_count", g_toolbarDxHost.DebugGetRenderCount(), S_OK);
-    Debug::Perf::EmitValue(L"monitor.ui.status_render_count", g_statusDxHost.DebugGetRenderCount(), S_OK);
-    Debug::Perf::EmitValue(L"monitor.ui.toolbar_present_failure_count", g_toolbarDxHost.DebugGetPresentFailureCount(), S_OK);
-    Debug::Perf::EmitValue(L"monitor.ui.status_present_failure_count", g_statusDxHost.DebugGetPresentFailureCount(), S_OK);
+    Debug::Perf::EmitValue(L"monitor.ui.toolbar_render_count", g_toolbarDxHost.value().DebugGetRenderCount(), S_OK);
+    Debug::Perf::EmitValue(L"monitor.ui.status_render_count", g_statusDxHost.value().DebugGetRenderCount(), S_OK);
+    Debug::Perf::EmitValue(L"monitor.ui.toolbar_present_failure_count", g_toolbarDxHost.value().DebugGetPresentFailureCount(), S_OK);
+    Debug::Perf::EmitValue(L"monitor.ui.status_present_failure_count", g_statusDxHost.value().DebugGetPresentFailureCount(), S_OK);
     Debug::Perf::EmitValue(L"monitor.ui.dxhost_attached_count", static_cast<uint64_t>(DxUi::DebugGetAttachedWindowHostCount()), S_OK);
 
     FinalizeMonitorChromeSelfTest(passed,
@@ -4298,6 +4367,58 @@ Localization::LanguagePreference GetLanguagePreferenceFromSettings(const Common:
 }
 
 // Separate function with C++ objects (cannot use __try/__except)
+// The protocol borrows the record on the faulting thread. Keep the original exception context for the
+// existing single-writer minidump path. DxUi owns termination after the synchronous report returns.
+static HRESULT ReportDxUiFailure(void*, const DxUi::Failure::Record& record) noexcept
+{
+    auto exception = record.exception;
+    auto context   = record.context;
+    EXCEPTION_POINTERS pointers{&exception, &context};
+    return RedSalamanderMonitor::CrashReports::WriteFatalDump(&pointers);
+}
+
+static HRESULT RetireDxUi(DxUi::Failure::ProcessHooks& hooks) noexcept
+{
+    const ULONGLONG start         = GetTickCount64();
+    constexpr ULONGLONG timeoutMs = 5000u;
+    std::optional<int> quit;
+    const auto restoreQuit = wil::scope_exit([&]() noexcept
+    {
+        if (quit)
+            PostQuitMessage(quit.value());
+    });
+    for (;;)
+    {
+        const HRESULT result = hooks.Uninstall();
+        if (result != HRESULT_FROM_WIN32(ERROR_BUSY))
+            return result;
+        if (GetTickCount64() - start >= timeoutMs)
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        // Only the EXE may disconnect process-wide UIA providers. COM and the reporter are still live.
+        const HRESULT disconnected = DxUi::Failure::InvokeNative(&UiaDisconnectAllProviders);
+        if (FAILED(disconnected))
+            return disconnected;
+        const ULONGLONG elapsed = GetTickCount64() - start;
+        if (elapsed >= timeoutMs)
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        const DWORD wait = static_cast<DWORD>((std::min)(50ull, timeoutMs - elapsed));
+        if (MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+            return HRESULT_FROM_WIN32(GetLastError());
+        MSG message{};
+        for (unsigned count = 0u; count < 64u && PeekMessageW(&message, nullptr, 0u, 0u, PM_REMOVE); ++count)
+        {
+            if (message.message == WM_QUIT)
+            {
+                if (! quit)
+                    quit = static_cast<int>(message.wParam);
+                continue;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
 static int RunApplication(HINSTANCE hInstance, int nCmdShow)
 {
     namespace CrashReports            = RedSalamanderMonitor::CrashReports;
@@ -4305,9 +4426,10 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     const bool crashWorkerProbe       = HasCommandLineArg(L"--crash-probe-worker");
     const bool crashWatcherAllocation = HasCommandLineArg(L"--crash-probe-watcher-allocation");
     const bool crashLayoutAllocation  = HasCommandLineArg(L"--crash-probe-layout-allocation");
+    const bool crashDxUi              = HasCommandLineArg(L"--crash-probe-dxui");
     const bool failureReportSelfTest  = HasCommandLineArg(L"--failure-report-self-test");
 #if ! defined(ENABLE_TESTS)
-    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation || failureReportSelfTest ||
+    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation || crashDxUi || failureReportSelfTest ||
         HasCommandLineArg(kMonitorChromeSelfTestArg) || HasCommandLineArg(kMonitorScrollbackSelfTestArg))
         return ERROR_NOT_SUPPORTED;
 #else
@@ -4354,7 +4476,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     }
 
 #if defined(ENABLE_TESTS)
-    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation)
+    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation || crashDxUi)
     {
         RedSalamander::TestSupport::RouteFailureReportsAwayFromDialogs();
         std::error_code error;
@@ -4365,11 +4487,22 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
             probe = L"watcher-allocation";
         else if (crashLayoutAllocation)
             probe = L"layout-allocation";
+        else if (crashDxUi)
+            probe = L"dxui";
         const auto directory = RedSalamander::TestSupport::AcquireTestDirectory({L"crash-probes", probe, L""}, error);
         if (error || directory.empty())
             return ERROR_ACCESS_DENIED;
         if (const HRESULT installed = CrashReports::Install(directory); FAILED(installed))
             return static_cast<int>(installed);
+
+        if (crashDxUi)
+        {
+            DxUi::Failure::ProcessHooks probeHooks;
+            if (const HRESULT result = probeHooks.Install(ReportDxUiFailure); FAILED(result))
+                return static_cast<int>(result);
+            const DxUi::Failure::Scope scope;
+            DxUi::Failure::FailContract(E_UNEXPECTED);
+        }
 
         if (crashWatcherAllocation)
         {
@@ -4470,8 +4603,33 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     if (g_monitorChromeSelfTest.enabled || g_monitorScrollbackSelfTestOptions.enabled)
     {
         RedSalamander::TestSupport::RouteFailureReportsAwayFromDialogs();
+        // These tests drive their children synchronously. A slow run can otherwise leave a ghost window
+        // in place of the real viewer, preventing its toolbar from receiving WM_PAINT after re-show.
+        DisableProcessWindowsGhosting();
     }
 #endif
+
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized))
+        return static_cast<int>(initialized);
+    const auto apartment = wil::scope_exit([]() noexcept { CoUninitialize(); });
+    DxUi::Failure::ProcessHooks hooks;
+    if (const HRESULT installed = hooks.Install(ReportDxUiFailure); FAILED(installed))
+        return static_cast<int>(installed);
+    // Construct the hosts before the window and retire them after its children, settings and file workers.
+    // No failure scope spans COM setup, the pump or teardown of a foreign callback.
+    const auto shutdown = wil::scope_exit([&]() noexcept
+    {
+        g_statusDxHost.reset();
+        g_toolbarDxHost.reset();
+        if (const HRESULT retired = RetireDxUi(hooks); FAILED(retired))
+            DxUi::Failure::FailContract(retired);
+    });
+    {
+        const DxUi::Failure::Scope construction;
+        g_toolbarDxHost.emplace();
+        g_statusDxHost.emplace();
+    }
 
     const auto tryCreateInstanceMutex = [&]() -> bool
     {
@@ -5312,12 +5470,12 @@ LRESULT OnDestroyMainWindow(HWND hWnd)
     g_hColorView.reset();
     if (g_hToolbar)
     {
-        g_toolbarDxHost.Detach();
+        g_toolbarDxHost.value().Detach();
         g_hToolbar.reset();
     }
     if (g_hStatusBar)
     {
-        g_statusDxHost.Detach();
+        g_statusDxHost.value().Detach();
         g_hStatusBar.reset();
     }
 
@@ -5373,6 +5531,12 @@ LRESULT MonitorWindow::HandleMessage(HWND hWnd, UINT message, WPARAM wParam, LPA
         case WM_MOVE: g_colorView.RefreshMonitorAdapter(); return DefWindowProcW(hWnd, message, wParam, lParam);
         case WM_DISPLAYCHANGE: g_colorView.RefreshMonitorAdapter(true); return DefWindowProcW(hWnd, message, wParam, lParam);
         case WM_SETTINGCHANGE:
+            // Windows broadcasts to top-level windows. Each child owns its own cached blink and hover settings.
+            if (g_hToolbar)
+                SendMessageW(g_hToolbar.get(), message, wParam, lParam);
+            if (g_hStatusBar)
+                SendMessageW(g_hStatusBar.get(), message, wParam, lParam);
+            return OnSystemThemeChangedMainWindow(hWnd);
         case WM_THEMECHANGED:
         case WM_DWMCOLORIZATIONCOLORCHANGED:
         case WM_SYSCOLORCHANGE: return OnSystemThemeChangedMainWindow(hWnd);
