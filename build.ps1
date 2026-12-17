@@ -163,7 +163,14 @@ $artifacts=@(Get-ChildItem -LiteralPath $output -Recurse -File | Where-Object {
 Write-NativeBuildResult -Project RedMonitor -Platform $Platform -Configuration $Configuration `
     -LogPath (Join-Path $output 'build.log') -Artifacts @((Join-Path $output 'RedMonitor.exe'),$receipt) `
     -Executable (Join-Path $output 'RedMonitor.exe') -Duration $nativeEntryElapsed.Elapsed
-} catch {$buildFailure=$_;throw}
+} catch {
+    $buildFailure=$_
+    if (-not $Clean) {
+        Write-Host "If dependencies need to be restored, run this command from the repository root."
+        Write-Host "  ./restore.ps1 -Platform $Platform -Configuration '$Configuration'"
+    }
+    throw
+}
 finally {
     try{if($null -ne $sdkInput -and -not $sdkInput.Closed){Close-CiPinnedSdkInput $sdkInput}}
     catch{if($null -eq $buildFailure){throw}else{Write-Warning ('SDK close also failed: '+$_.Exception.Message)}}
