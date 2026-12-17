@@ -3,6 +3,7 @@
 Entries are generated from [Changes](Changes/README.md). Existing release notes remain in their original locations.
 
 ## Unreleased
+- Move the viewer to DxUi API 6 with process-owned failure reporting, explicit child-host lifetime, live user settings and a frame-aware re-show test. Stage the libfyaml and xxHash source notices and verify that the extracted package links to its DxUi lock, source records and licenses. The independent client header stays at API 1. Keep the real viewer window available for repaint checks during slow chrome and scrollback self-tests.
 - Keep shared WinGet installer metadata at the manifest root and use the exact GitHub release date for native installation checks and submission.
 - Adopt the shared release picker and action. The version PR precedes qualification, and the operator can publish the qualified ZIPs with or without a WinGet submission.
 - Advance the shared CI engine pin and workflow callers to d8ace293, which archives the completed ecosystem audit.
