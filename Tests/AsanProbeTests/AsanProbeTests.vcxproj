@@ -11,7 +11,7 @@
  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
  <PropertyGroup><TargetName>AsanProbe</TargetName></PropertyGroup>
 
- <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$(RedMonitorRoot)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>ENABLE_TESTS;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><SubSystem>Console</SubSystem><AdditionalDependencies>yyjson.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+ <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$(RedMonitorRoot)src;$(RedMonitorRoot)Tests;$(RedMonitorRoot)Tests\Support;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>ENABLE_TESTS;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><SubSystem>Console</SubSystem><AdditionalDependencies>yyjson.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
  <ItemGroup>
   <ClCompile Include="Asan.Tests.Probe.cpp">
    <!-- The sanitizer probe deliberately uses volatile memory accesses. ARM64 reports C4746 for those accesses. -->

@@ -132,9 +132,10 @@ using DxUi::Toggle;
 using DxUi::Toolbar;
 using DxUi::WindowHost;
 
-constexpr wchar_t kAppId[]                                = L"RedSalamanderMonitor";
-constexpr wchar_t kWindowId[]                             = L"MonitorWindow";
-constexpr wchar_t kDxHostClassName[]                      = L"RedSalamanderMonitor.DxHost";
+constexpr wchar_t kAppId[]           = L"RedSalamanderMonitor";
+constexpr wchar_t kWindowId[]        = L"MonitorWindow";
+constexpr wchar_t kDxHostClassName[] = L"RedSalamanderMonitor.DxHost";
+#if defined(ENABLE_TESTS)
 constexpr std::wstring_view kMonitorChromeSelfTestArg     = L"--chrome-selftest";
 constexpr std::wstring_view kMonitorScrollbackSelfTestArg = L"--monitor-scrollback-selftest";
 constexpr std::wstring_view kMonitorEtwBurstModePrefix    = L"--monitor-etw-burst-mode=";
@@ -144,33 +145,39 @@ constexpr std::wstring_view kMonitorEtwBurstLatencyMode   = L"latency";
 constexpr std::wstring_view kMonitorAreaName              = L"Monitor";
 constexpr std::wstring_view kMonitorScenarioName          = L"monitor.chrome.dxui_toolbar_statusstrip";
 constexpr UINT kMsgRunMonitorChromeSelfTest               = WM_APP + 0x61C;
-constexpr UINT kMsgMonitorFileOpenProgress                = WM_APP + 0x61D;
-constexpr UINT kMsgMonitorFileOpenCompleted               = WM_APP + 0x61E;
-constexpr UINT kMsgMonitorFileSaveProgress                = WM_APP + 0x61F;
-constexpr UINT kMsgMonitorFileSaveCompleted               = WM_APP + 0x620;
-constexpr UINT kMsgMonitorSettingsFileReady               = WM_APP + 0x62A;
+#endif
+constexpr UINT kMsgMonitorFileOpenProgress  = WM_APP + 0x61D;
+constexpr UINT kMsgMonitorFileOpenCompleted = WM_APP + 0x61E;
+constexpr UINT kMsgMonitorFileSaveProgress  = WM_APP + 0x61F;
+constexpr UINT kMsgMonitorFileSaveCompleted = WM_APP + 0x620;
+constexpr UINT kMsgMonitorSettingsFileReady = WM_APP + 0x62A;
 
+#if defined(ENABLE_TESTS)
 #if defined(_DEBUG)
 constexpr std::wstring_view kMonitorBuildFlavor = L"Debug";
 #else
 constexpr std::wstring_view kMonitorBuildFlavor = L"Release";
 #endif
+#endif
 
-constexpr wchar_t kMonitorHelpText[] = L"RedSalamanderMonitor\r\n"
+constexpr wchar_t kMonitorHelpText[] = L"RedMonitor\r\n"
                                        L"\r\n"
                                        L"Usage:\r\n"
-                                       L"  RedSalamanderMonitor.exe [options]\r\n"
+                                       L"  RedMonitor.exe [options]\r\n"
                                        L"\r\n"
                                        L"Options:\r\n"
                                        L"  -h, --help, /?                 Show this help.\r\n"
-                                       L"  --warp                          Use WARP software rendering.\r\n"
-                                       L"  --etw                           Enable RedSalamanderMonitor self Info/Perf/Debug ETW diagnostics.\r\n"
-                                       L"  --perf                          Write RedSalamanderMonitor perf metrics to the default JSONL path.\r\n"
-                                       L"  --perf=PATH                     Write RedSalamanderMonitor perf metrics to a custom JSONL path.\r\n"
-                                       L"  --monitor-scrollback-selftest    Run monitor selftest scrollback frame scenario.\r\n"
+                                       L"  --warp                         Use WARP software rendering.\r\n"
+                                       L"  --etw                          Enable RedMonitor self Info/Perf/Debug ETW diagnostics.\r\n"
+                                       L"  --runtime-contract             Verify packaged schema, themes, and satellite resources.\r\n"
+#if defined(ENABLE_TESTS)
+                                       L"  --perf                         Write RedMonitor perf metrics to the default JSONL path.\r\n"
+                                       L"  --perf=PATH                    Write RedMonitor perf metrics to a custom JSONL path.\r\n"
+                                       L"  --monitor-scrollback-selftest  Run monitor selftest scrollback frame scenario.\r\n"
                                        L"  --monitor-etw-burst-mode=latency Run monitor selftest ETW latency burst scenario.\r\n"
-                                       L"  --monitor-etw-burst-count=N      Set latency burst sample count.\r\n"
-                                       L"  --monitor-etw-burst-size=N       Set latency burst payload characters.\r\n"
+                                       L"  --monitor-etw-burst-count=N    Set latency burst sample count.\r\n"
+                                       L"  --monitor-etw-burst-size=N     Set latency burst payload characters.\r\n"
+#endif
                                        L"\r\n";
 
 HMENU g_viewThemeMenu = nullptr;
@@ -241,6 +248,7 @@ Button* g_toolbarSaveButton    = nullptr;
 Button* g_toolbarCopyButton    = nullptr;
 Toggle* g_toolbarShowIdsToggle = nullptr;
 StatusStrip* g_statusStrip     = nullptr;
+#if defined(ENABLE_TESTS)
 struct MonitorChromeSelfTestCheck final
 {
     std::wstring name;
@@ -294,6 +302,7 @@ struct MonitorChromeSelfTestContext final
 MonitorChromeSelfTestContext g_monitorChromeSelfTest;
 MonitorEtwBurstOptions g_monitorEtwBurstOptions;
 MonitorScrollbackSelfTestOptions g_monitorScrollbackSelfTestOptions;
+#endif
 
 struct MonitorFileOpenProgress final
 {
@@ -348,7 +357,6 @@ std::atomic<bool> g_failNextMonitorFileOpenThreadStart{false};
 std::atomic<bool> g_failNextMonitorFileSaveThreadStart{false};
 std::atomic<uint64_t> g_monitorFileOpenCompletionPostCount{0u};
 std::atomic<uint64_t> g_monitorFileSaveCompletionPostCount{0u};
-#endif
 
 constexpr std::array<std::wstring_view, 6> kRequiredMonitorFrameMetrics{{
     L"monitor.frame.total_us",
@@ -413,6 +421,7 @@ constexpr std::array<std::wstring_view, 4> kSummarizedMonitorScrollbackMetrics{{
     L"monitor.frame.total_us",
     L"monitor.frame.present_us",
 }};
+#endif
 
 void SyncToolbarState() noexcept;
 void UpdateStatusBar();
@@ -762,6 +771,7 @@ bool HasCommandLineArg(std::wstring_view arg) noexcept
     return false;
 }
 
+#if defined(ENABLE_TESTS)
 bool TryGetCommandLineArgValue(std::wstring_view prefix, std::wstring& value) noexcept
 {
     value.clear();
@@ -860,6 +870,64 @@ MonitorEtwBurstOptions ReadMonitorEtwBurstOptions() noexcept
 
     return options;
 }
+#else
+[[nodiscard]] bool HasDisallowedProductionTestArg() noexcept
+{
+    constexpr std::array<std::wstring_view, 9> kExactSwitches{{
+        L"--crash-probe",
+        L"--crash-probe-worker",
+        L"--crash-probe-watcher-allocation",
+        L"--crash-probe-layout-allocation",
+        L"--crash-probe-dxui",
+        L"--failure-report-self-test",
+        L"--chrome-selftest",
+        L"--monitor-scrollback-selftest",
+        L"--perf",
+    }};
+    constexpr std::array<std::wstring_view, 7> kPrefixes{{
+        L"--monitor-etw-burst-mode=",
+        L"--monitor-etw-burst-count=",
+        L"--monitor-etw-burst-size=",
+        L"--perf=",
+        L"--monitor-etw-burst-mode",
+        L"--monitor-etw-burst-count",
+        L"--monitor-etw-burst-size",
+    }};
+
+    int argc = 0;
+    wil::unique_hlocal_ptr<wchar_t*> argv(::CommandLineToArgvW(::GetCommandLineW(), &argc));
+    if (! argv || argc <= 1)
+    {
+        return false;
+    }
+
+    for (int i = 1; i < argc; ++i)
+    {
+        const wchar_t* const raw = argv.get()[i];
+        if (! raw)
+        {
+            continue;
+        }
+        const std::wstring_view arg(raw);
+        for (const std::wstring_view exact : kExactSwitches)
+        {
+            if (arg.size() == exact.size() && _wcsnicmp(arg.data(), exact.data(), exact.size()) == 0)
+            {
+                return true;
+            }
+        }
+        for (const std::wstring_view prefix : kPrefixes)
+        {
+            if (arg.size() >= prefix.size() && _wcsnicmp(arg.data(), prefix.data(), prefix.size()) == 0)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+#endif
 
 void WriteMonitorHelpText(HINSTANCE hInstance) noexcept
 {
@@ -907,9 +975,10 @@ void WriteMonitorHelpText(HINSTANCE hInstance) noexcept
         return;
     }
 
-    ShowModalMessageDialog(hInstance, nullptr, L"RedSalamanderMonitor Help", kMonitorHelpText);
+    ShowModalMessageDialog(hInstance, nullptr, L"RedMonitor Help", kMonitorHelpText);
 }
 
+#if defined(ENABLE_TESTS)
 std::wstring GetEnvironmentVariableString(std::wstring_view name) noexcept
 {
     return EnvironmentVariables::Read(name).value_or(std::wstring{});
@@ -1010,7 +1079,6 @@ bool WriteUtf8TextFile(const std::filesystem::path& path, std::string_view text,
     return ::WriteFile(file.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
 }
 
-#if defined(ENABLE_TESTS)
 std::string ReadBinaryFile(const std::filesystem::path& path) noexcept
 {
     std::ifstream input(path, std::ios::binary);
@@ -1020,7 +1088,6 @@ std::string ReadBinaryFile(const std::filesystem::path& path) noexcept
     }
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
-#endif
 
 std::string EscapeJsonUtf8(std::string_view text)
 {
@@ -1616,6 +1683,7 @@ bool InitializeMonitorChromeSelfTestArtifacts() noexcept
 
     return true;
 }
+#endif
 
 bool RelaunchSelfElevated(HWND owner, std::wstring_view extraArg) noexcept
 {
@@ -3608,16 +3676,9 @@ MonitorRetainedStateIoSelfTestResult RunMonitorRetainedStateIoSelfTest(HWND hWnd
 }
 #endif
 
+#if defined(ENABLE_TESTS)
 LRESULT RunMonitorChromeSelfTest(HWND hWnd)
 {
-#if ! defined(ENABLE_TESTS)
-    if (g_monitorChromeSelfTest.enabled)
-    {
-        FinalizeMonitorChromeSelfTest(false, L"Monitor DxUI chrome selftest requires ENABLE_TESTS.");
-        ::DestroyWindow(hWnd);
-    }
-    return 0;
-#else
     if (! g_monitorChromeSelfTest.enabled)
     {
         return 0;
@@ -3660,13 +3721,11 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
     passed &= require(L"status rendered", statusReady);
     passed &= require(L"toolbar present failures", g_toolbarDxHost.value().DebugGetPresentFailureCount() == 0u);
     passed &= require(L"status present failures", g_statusDxHost.value().DebugGetPresentFailureCount() == 0u);
-#if defined(ENABLE_TESTS)
     const unsigned toolbarSettingsBefore = g_toolbarSettingsMessages;
     const unsigned statusSettingsBefore  = g_statusSettingsMessages;
     SendMessageW(hWnd, WM_SETTINGCHANGE, SPI_SETMOUSEHOVERTIME, 0);
     passed &= require(L"live settings reach toolbar exactly once", g_toolbarSettingsMessages == toolbarSettingsBefore + 1u);
     passed &= require(L"live settings reach status exactly once", g_statusSettingsMessages == statusSettingsBefore + 1u);
-#endif
     passed &= require(L"toolbar new label", g_toolbarNewButton && ! g_toolbarNewButton->GetText().empty());
     passed &= require(L"toolbar open label", g_toolbarOpenButton && ! g_toolbarOpenButton->GetText().empty());
     passed &= require(L"toolbar save label", g_toolbarSaveButton && ! g_toolbarSaveButton->GetText().empty());
@@ -4092,8 +4151,8 @@ LRESULT RunMonitorChromeSelfTest(HWND hWnd)
                                   passed ? L"Monitor DxUI toolbar/status strip selftest passed." : L"Monitor DxUI toolbar/status strip selftest failed.");
     ::DestroyWindow(hWnd);
     return 0;
-#endif
 }
+#endif
 } // namespace
 
 namespace
@@ -4140,8 +4199,10 @@ private:
 
 void MonitorWindow::StartSettingsEditor(HWND owner)
 {
+#if defined(ENABLE_TESTS)
     if (g_monitorChromeSelfTest.enabled)
         return;
+#endif
     if (_settingsEditorWorker.joinable())
     {
         if (WaitForSingleObject(_settingsEditorWorker.native_handle(), 0) != WAIT_OBJECT_0)
@@ -4421,18 +4482,19 @@ static HRESULT RetireDxUi(DxUi::Failure::ProcessHooks& hooks) noexcept
 
 static int RunApplication(HINSTANCE hInstance, int nCmdShow)
 {
-    namespace CrashReports            = RedSalamanderMonitor::CrashReports;
+    namespace CrashReports = RedSalamanderMonitor::CrashReports;
+#if ! defined(ENABLE_TESTS)
+    if (HasDisallowedProductionTestArg())
+    {
+        return 2;
+    }
+#else
     const bool crashProbe             = HasCommandLineArg(L"--crash-probe");
     const bool crashWorkerProbe       = HasCommandLineArg(L"--crash-probe-worker");
     const bool crashWatcherAllocation = HasCommandLineArg(L"--crash-probe-watcher-allocation");
     const bool crashLayoutAllocation  = HasCommandLineArg(L"--crash-probe-layout-allocation");
     const bool crashDxUi              = HasCommandLineArg(L"--crash-probe-dxui");
     const bool failureReportSelfTest  = HasCommandLineArg(L"--failure-report-self-test");
-#if ! defined(ENABLE_TESTS)
-    if (crashProbe || crashWorkerProbe || crashWatcherAllocation || crashLayoutAllocation || crashDxUi || failureReportSelfTest ||
-        HasCommandLineArg(kMonitorChromeSelfTestArg) || HasCommandLineArg(kMonitorScrollbackSelfTestArg))
-        return ERROR_NOT_SUPPORTED;
-#else
     if (failureReportSelfTest)
     {
         RedSalamander::TestSupport::RouteFailureReportsAwayFromDialogs();
@@ -4562,7 +4624,8 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     }
 #endif
 
-    g_forceWarpRendering                       = HasCommandLineArg(L"--warp");
+    g_forceWarpRendering = HasCommandLineArg(L"--warp");
+#if defined(ENABLE_TESTS)
     g_monitorChromeSelfTest.enabled            = HasCommandLineArg(kMonitorChromeSelfTestArg);
     g_monitorEtwBurstOptions                   = ReadMonitorEtwBurstOptions();
     g_monitorScrollbackSelfTestOptions.enabled = HasCommandLineArg(kMonitorScrollbackSelfTestArg);
@@ -4571,6 +4634,9 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
     const bool perfCapture        = customPerfPath || HasCommandLineArg(L"--perf");
     const bool useLocalCrashStore = ! g_monitorChromeSelfTest.enabled && ! g_monitorScrollbackSelfTestOptions.enabled &&
                                     ! g_monitorEtwBurstOptions.latencyMode && ! perfCapture && nCmdShow != SW_HIDE;
+#else
+    const bool useLocalCrashStore = nCmdShow != SW_HIDE;
+#endif
     std::filesystem::path crashDirectory;
     if (useLocalCrashStore)
     {
@@ -4588,12 +4654,14 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         static_cast<void>(::SetEnvironmentVariableW(L"REDSALAMANDER_DIAGNOSTICS_ETW", L"1"));
     }
 
+#if defined(ENABLE_TESTS)
     if (perfCapture)
     {
         const std::filesystem::path perfPath =
             (customPerfPath && ! perfJsonlPath.empty()) ? std::filesystem::path(perfJsonlPath) : GetDefaultMonitorPerfJsonlPath();
         Debug::Perf::ConfigureJsonlOutput(perfPath, L"RedSalamanderMonitor", kMonitorBuildFlavor);
     }
+#endif
 
     wil::unique_handle instanceMutex;
     DWORD mutexCreationError = ERROR_SUCCESS;
@@ -4638,12 +4706,20 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         return static_cast<bool>(instanceMutex);
     };
 
+#if defined(ENABLE_TESTS)
+    const auto chromeSelfTestExitCode = [&]() noexcept { return g_monitorChromeSelfTest.enabled ? 1 : FALSE; };
+    const bool chromeSelfTestEnabled  = g_monitorChromeSelfTest.enabled;
+#else
+    const auto chromeSelfTestExitCode    = []() noexcept { return FALSE; };
+    constexpr bool chromeSelfTestEnabled = false;
+#endif
+
     if (! tryCreateInstanceMutex())
     {
         const std::wstring caption = LoadStringResource(hInstance, IDS_APP_TITLE);
         const std::wstring message = LoadStringResource(hInstance, IDS_MSG_INSTANCE_GUARD_FAILED);
         ShowModalMessageDialog(hInstance, nullptr, caption.c_str(), message.c_str());
-        return g_monitorChromeSelfTest.enabled ? 1 : FALSE;
+        return chromeSelfTestExitCode();
     }
 
     if (mutexCreationError == ERROR_ALREADY_EXISTS)
@@ -4651,7 +4727,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         if (! HasCommandLineArg(kWaitInstanceArg))
         {
             OutputDebugStringW(L"RedMonitor is already running.");
-            return g_monitorChromeSelfTest.enabled ? 1 : FALSE;
+            return chromeSelfTestExitCode();
         }
 
         instanceMutex.reset();
@@ -4666,7 +4742,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
                 const std::wstring caption = LoadStringResource(hInstance, IDS_APP_TITLE);
                 const std::wstring message = LoadStringResource(hInstance, IDS_MSG_INSTANCE_GUARD_FAILED);
                 ShowModalMessageDialog(hInstance, nullptr, caption.c_str(), message.c_str());
-                return g_monitorChromeSelfTest.enabled ? 1 : FALSE;
+                return chromeSelfTestExitCode();
             }
 
             if (mutexCreationError != ERROR_ALREADY_EXISTS)
@@ -4679,7 +4755,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
             if ((::GetTickCount64() - startTick) > kWaitInstanceTimeoutMs)
             {
                 OutputDebugStringW(L"Timed out waiting for previous instance to exit.");
-                return g_monitorChromeSelfTest.enabled ? 1 : FALSE;
+                return chromeSelfTestExitCode();
             }
         }
     }
@@ -4691,7 +4767,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
 
     InitializeDpiAwareness();
 
-    if (! g_monitorChromeSelfTest.enabled)
+    if (! chromeSelfTestEnabled)
     {
         g_config.Load();
     }
@@ -4702,7 +4778,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         Common::Settings::LoadThemeDefinitionsFromDirectory(themesDir, g_fileThemes);
     }
 
-    if (! g_monitorChromeSelfTest.enabled)
+    if (! chromeSelfTestEnabled)
     {
         Common::Settings::LoadSettings(Common::Settings::kMonitorSettingsAppId, g_settings);
     }
@@ -4760,6 +4836,7 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
         g_settings.monitor                      = std::move(monitorSettings);
     }
 
+#if defined(ENABLE_TESTS)
     if (g_monitorChromeSelfTest.enabled)
     {
         g_toolbarVisible                = true;
@@ -4777,16 +4854,19 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
             return 1;
         }
     }
+#endif
 
     MonitorWindow mainWindow;
     const HWND hWnd = mainWindow.Create(hInstance, nCmdShow);
     if (! hWnd)
     {
+#if defined(ENABLE_TESTS)
         if (g_monitorChromeSelfTest.enabled)
         {
             FinalizeMonitorChromeSelfTest(false, L"Main window creation failed before selftest.");
         }
-        return g_monitorChromeSelfTest.enabled ? 1 : FALSE;
+#endif
+        return chromeSelfTestExitCode();
     }
 
     if (useLocalCrashStore)
@@ -4819,10 +4899,12 @@ static int RunApplication(HINSTANCE hInstance, int nCmdShow)
 
     mainWindow.FinishSettingsIo();
 
+#if defined(ENABLE_TESTS)
     if (g_monitorChromeSelfTest.enabled && ! g_monitorChromeSelfTest.completed)
     {
         FinalizeMonitorChromeSelfTest(false, L"Monitor selftest ended before completion.");
     }
+#endif
 
     return static_cast<int>(msg.wParam);
 }
@@ -4893,7 +4975,12 @@ HWND MonitorWindow::Create(HINSTANCE hInstance, int nCmdShow)
         return nullptr;
     }
 
-    if (! g_monitorChromeSelfTest.enabled)
+#if defined(ENABLE_TESTS)
+    const bool chromeSelfTestEnabled = g_monitorChromeSelfTest.enabled;
+#else
+    constexpr bool chromeSelfTestEnabled = false;
+#endif
+    if (! chromeSelfTestEnabled)
     {
         SetWindowLongPtrW(hWnd, GWL_EXSTYLE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE) & ~WS_EX_NOACTIVATE);
     }
@@ -4916,10 +5003,10 @@ HWND MonitorWindow::Create(HINSTANCE hInstance, int nCmdShow)
         showCmd = normalized.state == Common::Settings::WindowState::Maximized ? SW_MAXIMIZE : SW_SHOWNORMAL;
     }
 
-    ShowWindow(hWnd, g_monitorChromeSelfTest.enabled ? SW_SHOWNOACTIVATE : showCmd);
+    ShowWindow(hWnd, chromeSelfTestEnabled ? SW_SHOWNOACTIVATE : showCmd);
     UpdateWindow(hWnd);
 
-    if (! g_monitorChromeSelfTest.enabled)
+    if (! chromeSelfTestEnabled)
     {
         const auto path       = Common::Settings::GetSettingsPath(Common::Settings::kMonitorSettingsAppId);
         const HRESULT watched = _settingsWatcher.Start(hWnd, path);
@@ -5099,7 +5186,12 @@ LRESULT OnCreateMainWindow(HWND hWnd)
 
     ApplyStoredMonitorPresentation(hWnd, false);
 
-    if (! g_monitorChromeSelfTest.enabled)
+#if defined(ENABLE_TESTS)
+    const bool chromeSelfTestEnabled = g_monitorChromeSelfTest.enabled;
+#else
+    constexpr bool chromeSelfTestEnabled = false;
+#endif
+    if (! chromeSelfTestEnabled)
     {
         g_etwListener                = std::make_unique<EtwListener>();
         const DWORD monitorProcessId = GetCurrentProcessId();
@@ -5143,10 +5235,12 @@ LRESULT OnCreateMainWindow(HWND hWnd)
     }
 
     SetTimer(hWnd, kStatusBarTimerId, kStatusBarUpdateIntervalMs, nullptr);
+#if defined(ENABLE_TESTS)
     if (g_monitorChromeSelfTest.enabled)
     {
         PostMessageW(hWnd, kMsgRunMonitorChromeSelfTest, 0, 0);
     }
+#endif
     return 0;
 }
 
@@ -5487,7 +5581,11 @@ LRESULT OnDestroyMainWindow(HWND hWnd)
     g_toolbarShowIdsToggle = nullptr;
     g_statusStrip          = nullptr;
 
+#if defined(ENABLE_TESTS)
     PostQuitMessage(g_monitorChromeSelfTest.enabled ? g_monitorChromeSelfTest.exitCode : 0);
+#else
+    PostQuitMessage(0);
+#endif
     return 0;
 }
 } // namespace
@@ -5540,7 +5638,9 @@ LRESULT MonitorWindow::HandleMessage(HWND hWnd, UINT message, WPARAM wParam, LPA
         case WM_THEMECHANGED:
         case WM_DWMCOLORIZATIONCOLORCHANGED:
         case WM_SYSCOLORCHANGE: return OnSystemThemeChangedMainWindow(hWnd);
+#if defined(ENABLE_TESTS)
         case kMsgRunMonitorChromeSelfTest: return RunMonitorChromeSelfTest(hWnd);
+#endif
         case kMsgMonitorFileOpenProgress: return OnMonitorFileOpenProgress(hWnd, lParam);
         case kMsgMonitorFileOpenCompleted: return OnMonitorFileOpenCompleted(hWnd, lParam);
         case kMsgMonitorFileSaveProgress: return OnMonitorFileSaveProgress(hWnd, lParam);
@@ -5563,7 +5663,11 @@ LRESULT MonitorWindow::HandleMessage(HWND hWnd, UINT message, WPARAM wParam, LPA
             {
                 Debug::Warning(L"RedMonitor settings live reload is unavailable: 0x{:08X}", status);
             }
+#if defined(ENABLE_TESTS)
             else if (! g_monitorChromeSelfTest.enabled)
+#else
+            else
+#endif
             {
                 ReloadMonitorSettings(hWnd, _retainAuthoredPlacement);
             }
@@ -5576,9 +5680,10 @@ LRESULT MonitorWindow::HandleMessage(HWND hWnd, UINT message, WPARAM wParam, LPA
             }
             return OnCommandMainWindow(hWnd, LOWORD(wParam), HIWORD(wParam), reinterpret_cast<HWND>(lParam));
         case WM_PAINT: return OnPaintMainWindow(hWnd);
-        case WM_DESTROY:
-            _settingsWatcher.Stop();
+        case WM_DESTROY: _settingsWatcher.Stop();
+#if defined(ENABLE_TESTS)
             if (! g_monitorChromeSelfTest.enabled)
+#endif
             {
                 CaptureMonitorSettings(hWnd, _retainAuthoredPlacement);
                 _saveSettingsOnExit = true;

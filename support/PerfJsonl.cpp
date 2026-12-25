@@ -3,6 +3,8 @@
 // (RedSalamander, plugins, etc.) share a single set of JSONL state.
 
 #include "Common.Tests.PerfJsonl.h"
+
+#if defined(ENABLE_TESTS)
 #include "HandleIo.h"
 #include "Helpers.h"
 
@@ -469,3 +471,4 @@ COMMON_API void ClearJsonlOutput() noexcept
 }
 
 } // namespace Debug::Perf
+#endif

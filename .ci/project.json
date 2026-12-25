@@ -57,6 +57,13 @@
           "--runtime-contract"
         ],
         "timeoutSeconds": 120
+      },
+      {
+        "command": "redmonitor",
+        "arguments": [
+          "--help"
+        ],
+        "timeoutSeconds": 30
       }
     ]
   }

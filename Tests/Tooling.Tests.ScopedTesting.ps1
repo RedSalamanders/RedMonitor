@@ -1,4 +1,4 @@
-<# .SYNOPSIS Exercises the product's real scoped runner in isolated Git and recording fixtures. #>
+﻿<# .SYNOPSIS Exercises the product's real scoped runner in isolated Git and recording fixtures. #>
 [CmdletBinding()]param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -82,7 +82,7 @@ $null=Get-RedMonitorClangFormat -Root $root
 [IO.File]::Copy((Join-Path $root '.build/shared-format/clang-format.whl'),(Join-Path $fixture '.build/shared-format/clang-format.whl'))
 
 $stub=@'
-param([switch]$Check,[string]$Configuration,[string]$Platform,[switch]$PassThru,[string]$PackageDirectory)
+param([switch]$Check,[string]$Configuration,[string]$Platform,[switch]$PassThru,[string]$PackageDirectory,[string]$ViewerTests,[switch]$ProductionOnly)
 $root=$PSScriptRoot
 if((Split-Path $root -Leaf) -eq 'Tests'){$root=Split-Path -Parent $root}
 $name=[IO.Path]::GetRelativePath($root,$PSCommandPath).Replace('\','/')
