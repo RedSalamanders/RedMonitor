@@ -75,12 +75,17 @@ if ($scoped) {
     $plan = Get-ScopedTestPlan -Manifest $manifest -Scopes $names -Configuration $Configuration
     $native = @($manifest.scopes | Where-Object { $_.native -and $_.name -cin $plan.scopes } | ForEach-Object name)
     if ($native.Count -ne $plan.scopes.Count) { throw 'test.ps1 accepts native scopes only.' }
-    if (-not $SkipBuild) {
-        $global:LASTEXITCODE = 0
-        & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -Configuration $Configuration
-        if ($LASTEXITCODE) { throw "Native build exited with code $LASTEXITCODE." }
+    if ('Regression' -in $native -or 'LiveEtw' -in $native) {
+        if (-not $SkipBuild) {
+            $global:LASTEXITCODE = 0
+            $viewerTests = if ($Configuration -eq 'Release') { @('-ViewerTests','true') } else { @() }
+            & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -Configuration $Configuration @viewerTests
+            if ($LASTEXITCODE) { throw "Native build exited with code $LASTEXITCODE." }
+        }
+        $sourceIdentity = Get-RedMonitorSourceIdentity
+    } else {
+        $sourceIdentity = Get-RedMonitorSourceIdentity
     }
-    $sourceIdentity = Get-RedMonitorSourceIdentity
     Import-Module (Join-Path $PSScriptRoot 'Build/TestRunEvidence.psm1') -Scope Local
     $evidence = Start-TestRunEvidence -Repository $PSScriptRoot -Context @{
         project='RedMonitor'; platform=$Platform; configuration=$Configuration; suites=$native; sourceIdentity=$sourceIdentity
@@ -94,6 +99,12 @@ if ($scoped) {
             if ($LASTEXITCODE) { throw "Regression or live ETW exited with code $LASTEXITCODE." }
         }
         if ('ContainedInstallation' -in $native) {
+            if (-not $SkipBuild -or ('Regression' -in $native) -or ('LiveEtw' -in $native)) {
+                $global:LASTEXITCODE = 0
+                $prodArgs = if ($Configuration -eq 'Release') { @('-ProductionOnly','-ViewerTests','false') } else { @() }
+                & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -Configuration $Configuration @prodArgs
+                if ($LASTEXITCODE) { throw "Production build exited with code $LASTEXITCODE." }
+            }
             $global:LASTEXITCODE = 0
             $package = & (Join-Path $PSScriptRoot 'package.ps1') -Platform $Platform -Configuration $Configuration -PassThru
             if ($LASTEXITCODE -or -not $package) { throw "Packaging failed (exit $LASTEXITCODE)." }
@@ -114,7 +125,8 @@ if ($scoped) {
     }
     return
 }
-if(-not $SkipBuild){& (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -Configuration $Configuration}
+$directBuildViewerTests = if ($Configuration -eq 'Release') { @('-ViewerTests','true') } else { @() }
+if(-not $SkipBuild){& (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -Configuration $Configuration @directBuildViewerTests}
 $lease=$null;$runtimeInput=$null
 try {
 if($localSdkMode){

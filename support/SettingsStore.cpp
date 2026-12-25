@@ -52,7 +52,9 @@
 
 #include "SettingsStore.h"
 
+#ifdef ENABLE_TESTS
 #include "Common.Tests.SandboxPath.h"
+#endif
 #include "Helpers.h"
 #include "LocalFileTransaction.h"
 #include "PathUtils.h"

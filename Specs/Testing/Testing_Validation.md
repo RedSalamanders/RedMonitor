@@ -39,7 +39,7 @@ operations keep their existing lock. Details of the attempt records are in the
 Every native test program answers `--failure-report-self-test` before initializing its normal test state.
 The root runner checks each program, including the test-enabled viewer and the ASan probe when built.
 Debug and ASan Debug emit the deliberate CRT diagnostic to stderr and exit 3. Release returns 0.
-The production viewer rejects the test switch before accessing user settings.
+The production viewer rejects the test switch with exit code `2` before accessing user settings, and `package.ps1` verifies `--help` omission and all 13 exit-`2` refusals against an isolated `LOCALAPPDATA` directory during clean-extraction smoke.
 
 Use `RedMonitor.exe --warp --chrome-selftest` on a test-enabled profile to verify the non-activating
 chrome scenario and assert that the log view created a WARP device. The probe uses in-memory

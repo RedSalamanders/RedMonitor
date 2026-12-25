@@ -27,7 +27,7 @@ try {
 $output=Join-Path $PSScriptRoot ".build/$Platform/$Configuration"
 $receipt=Get-Content -LiteralPath (Join-Path $output 'build-receipt.json') -Raw|ConvertFrom-Json
 if(-not $receipt.passed -or $receipt.sourceIdentity -cne (Get-RedMonitorSourceIdentity)){throw 'Build exact current source before packaging.'}
-if($Configuration -eq 'Release' -and $receipt.viewerTestsEnabled){throw 'A distributable Release viewer must be built with ViewerTests false.'}
+if($Configuration -eq 'Release' -and ($receipt.viewerTestsEnabled -or -not $receipt.productionOnly)){throw 'A distributable Release viewer must be built with -ProductionOnly and ViewerTests false.'}
 foreach($artifact in $receipt.artifacts){
     if((Get-FileHash -LiteralPath (Assert-RedMonitorOutputPath (Join-Path $output $artifact.path))).Hash -cne $artifact.sha256){throw "Changed artifact: $($artifact.path)"}
 }
@@ -162,20 +162,64 @@ try {
         throw 'Standalone package contains a legacy shared DLL.'
     }
     if($Configuration -eq 'Release' -and ($Platform -eq 'x64' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64')){
-        $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $extracted 'RedMonitor.exe'))
-        $start.ArgumentList.Add('--runtime-contract')
-        $start.WorkingDirectory=$extracted
-        $start.UseShellExecute=$false;$start.CreateNoWindow=$true
-        $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
-        $start.Environment['PATH']=Join-Path $env:SystemRoot 'System32'
-        $process=[Diagnostics.Process]::new();$process.StartInfo=$start
-        try{
-            if(-not $process.Start()){throw 'Could not launch the extracted runtime contract.'}
-            $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-            if(-not $process.WaitForExit(30000)){$process.Kill($true);$process.WaitForExit();throw 'Owned runtime contract timed out.'}
-            [IO.File]::WriteAllText((Join-Path $root 'runtime-contract.log'),$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult())
-            if($process.ExitCode -ne 0){throw "Extracted runtime contract failed: $($process.ExitCode)"}
-        }finally{$process.Dispose()}
+        $smokeLocalAppData=Join-Path $root 'smoke-localappdata'
+        $exePath=Join-Path $extracted 'RedMonitor.exe'
+        $invokeSmoke={
+            param([string[]]$SmokeArgs,[int]$ExpectedExit,[string]$Label)
+            $start=[Diagnostics.ProcessStartInfo]::new($exePath)
+            foreach($arg in $SmokeArgs){$start.ArgumentList.Add($arg)}
+            $start.WorkingDirectory=$extracted
+            $start.UseShellExecute=$false;$start.CreateNoWindow=$true
+            $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+            $start.Environment['PATH']=Join-Path $env:SystemRoot 'System32'
+            $start.Environment['LOCALAPPDATA']=$smokeLocalAppData
+            $process=[Diagnostics.Process]::new();$process.StartInfo=$start
+            try{
+                if(-not $process.Start()){throw "Could not launch extracted smoke: $Label"}
+                $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+                if(-not $process.WaitForExit(30000)){$process.Kill($true);$process.WaitForExit();throw "Owned smoke timed out: $Label"}
+                $outText=$stdout.GetAwaiter().GetResult()
+                $errText=$stderr.GetAwaiter().GetResult()
+                if($process.ExitCode -ne $ExpectedExit){
+                    throw "Extracted smoke '$Label' exited $($process.ExitCode), expected $ExpectedExit.`n$outText$errText"
+                }
+                if(Test-Path -LiteralPath $smokeLocalAppData){
+                    $created=@(Get-ChildItem -LiteralPath $smokeLocalAppData -Recurse -Force -ErrorAction SilentlyContinue)
+                    if($created.Count -gt 0){throw "Extracted smoke '$Label' wrote to isolated LOCALAPPDATA."}
+                }
+                [pscustomobject]@{stdout=$outText;stderr=$errText}
+            }finally{$process.Dispose()}
+        }
+        $contract=& $invokeSmoke @('--runtime-contract') 0 'runtime-contract'
+        [IO.File]::WriteAllText((Join-Path $root 'runtime-contract.log'),$contract.stdout+$contract.stderr)
+        $help=& $invokeSmoke @('--help') 0 'help'
+        [IO.File]::WriteAllText((Join-Path $root 'help.log'),$help.stdout+$help.stderr)
+        if($help.stdout -notmatch 'RedMonitor' -or $help.stdout -notmatch '--runtime-contract'){
+            throw 'Extracted --help output is missing expected RedMonitor production switches.'
+        }
+        foreach($forbidden in @('--crash-probe','--failure-report-self-test','--chrome-selftest','--monitor-scrollback-selftest','--monitor-etw-burst-','--perf')){
+            if($help.stdout.Contains($forbidden,[StringComparison]::OrdinalIgnoreCase)){
+                throw "Extracted Production Release --help leaked gated switch: $forbidden"
+            }
+        }
+        $refusedSwitches=@(
+            '--crash-probe',
+            '--crash-probe-worker',
+            '--crash-probe-watcher-allocation',
+            '--crash-probe-layout-allocation',
+            '--crash-probe-dxui',
+            '--failure-report-self-test',
+            '--chrome-selftest',
+            '--monitor-scrollback-selftest',
+            '--monitor-etw-burst-mode=latency',
+            '--monitor-etw-burst-count=10',
+            '--monitor-etw-burst-size=64',
+            '--perf',
+            '--perf=smoke.jsonl'
+        )
+        foreach($switch in $refusedSwitches){
+            $null=& $invokeSmoke @($switch) 2 "refuse-$switch"
+        }
         $smokeStatus = 'passed'
     } else {
         $smokeStatus = 'skipped'

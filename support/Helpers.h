@@ -1631,23 +1631,29 @@ constexpr ULONGLONG kPerfKeyword  = 0x0000000000000002ull;
 #endif
 }
 
-inline std::atomic<bool> g_runtimeMonitorDiagnosticsEnabled{false};
+// 0 = unresolved (check env var once), 1 = disabled, 2 = enabled
+inline std::atomic<int> g_runtimeMonitorDiagnosticsState{0};
 
 inline void SetRuntimeMonitorDiagnosticsEnabled(bool enabled) noexcept
 {
-    g_runtimeMonitorDiagnosticsEnabled.store(enabled, std::memory_order_release);
+    g_runtimeMonitorDiagnosticsState.store(enabled ? 2 : 1, std::memory_order_release);
 }
 
 [[nodiscard]] inline bool IsRuntimeMonitorDiagnosticsEnabled() noexcept
 {
-    if (g_runtimeMonitorDiagnosticsEnabled.load(std::memory_order_acquire))
+    const int state = g_runtimeMonitorDiagnosticsState.load(std::memory_order_acquire);
+    if (state != 0)
     {
-        return true;
+        return state == 2;
     }
 
     wchar_t value[8]{};
-    const DWORD chars = ::GetEnvironmentVariableW(L"REDSALAMANDER_DIAGNOSTICS_ETW", value, static_cast<DWORD>(_countof(value)));
-    return chars > 0 && value[0] != L'\0' && value[0] != L'0';
+    const DWORD chars  = ::GetEnvironmentVariableW(L"REDSALAMANDER_DIAGNOSTICS_ETW", value, static_cast<DWORD>(_countof(value)));
+    const bool enabled = chars > 0 && value[0] != L'\0' && value[0] != L'0';
+    int expected       = 0;
+    static_cast<void>(
+        g_runtimeMonitorDiagnosticsState.compare_exchange_strong(expected, enabled ? 2 : 1, std::memory_order_acq_rel, std::memory_order_acquire));
+    return g_runtimeMonitorDiagnosticsState.load(std::memory_order_acquire) == 2;
 }
 
 [[nodiscard]] inline constexpr bool ShouldEmitMonitorDiagnosticMessageTypeByDefault(InfoParam::Type type) noexcept
@@ -1747,10 +1753,12 @@ inline void PublishString(std::wstring_view payload) noexcept
     EmitEtwEvent(dbg, payload);
 }
 
-// Perf JSONL sink -- implementation lives in Common.dll (PerfJsonl.cpp).
+// Perf JSONL sink -- implementation lives in PerfJsonl.cpp (ENABLE_TESTS builds only).
+#if defined(ENABLE_TESTS)
 COMMON_API void WritePerfJsonl(std::wstring_view metric, std::wstring_view detail, uint64_t durationUs, uint64_t value0, uint64_t value1, HRESULT hr) noexcept;
 
 COMMON_API bool HasPerfJsonlOutput() noexcept;
+#endif
 } // namespace detail
 
 inline TransportStats GetTransportStats() noexcept
@@ -1770,7 +1778,11 @@ inline bool IsEnabled() noexcept
 
 inline bool HasJsonlOutput() noexcept
 {
+#if defined(ENABLE_TESTS)
     return detail::HasPerfJsonlOutput();
+#else
+    return false;
+#endif
 }
 
 inline bool IsCaptureEnabled() noexcept
@@ -1786,7 +1798,9 @@ inline bool IsCaptureEnabled() noexcept
 
 inline void Emit(std::wstring_view name, std::wstring_view detail, uint64_t durationUs, uint64_t value0 = 0, uint64_t value1 = 0, HRESULT hr = S_OK) noexcept
 {
+#if defined(ENABLE_TESTS)
     detail::WritePerfJsonl(name, detail, durationUs, value0, value1, hr);
+#endif
 
     if (! IsEnabled())
     {
@@ -1823,6 +1837,7 @@ inline void EmitDurationUs(std::wstring_view name, uint64_t durationUs, uint64_t
     Emit(name, L"duration", durationUs, value0, value1, hr);
 }
 
+#if defined(ENABLE_TESTS)
 COMMON_API void ConfigureJsonlOutput(const std::filesystem::path& path,
                                      std::wstring_view scenario    = {},
                                      std::wstring_view build       = {},
@@ -1832,6 +1847,7 @@ COMMON_API void ConfigureJsonlOutput(const std::filesystem::path& path,
                                      std::wstring_view runId       = {}) noexcept;
 
 COMMON_API void ClearJsonlOutput() noexcept;
+#endif
 
 class Scope final
 {
@@ -1864,7 +1880,9 @@ public:
 
         if (_jsonlEnabled)
         {
+#if defined(ENABLE_TESTS)
             detail::WritePerfJsonl(_name, _detail, durationUs, _value0, _value1, static_cast<HRESULT>(_hr));
+#endif
         }
 
         if (! _etwEnabled)

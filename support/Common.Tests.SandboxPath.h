@@ -1,5 +1,6 @@
 #pragma once
 
+#ifdef ENABLE_TESTS
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -437,3 +438,4 @@ inline constexpr std::wstring_view kTestSandboxDirectoryName{L"RedSalamander.Per
     return true;
 }
 } // namespace Common::Testing
+#endif

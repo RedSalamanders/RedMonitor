@@ -239,5 +239,26 @@ test mode requires an identified RedMonitor checkout and a destination below tha
 ## Viewer test hooks
 
 Viewer test hooks default on in Debug/ASan Debug and off in Release. The explicit ViewerTests mode
-is receipt-bound. Release packaging refuses test-enabled builds. Diagnostic images carry the
-RedSalamander.TestSurface=ENABLE_TESTS marker; native test executables have independent definitions.
+is receipt-bound. Release packaging requires a `-ProductionOnly` build with `ViewerTests false`
+and refuses test-enabled builds. Diagnostic images carry the `RedSalamander.TestSurface=ENABLE_TESTS`
+marker; native test executables have independent definitions. Local `test.ps1` runs Release
+regression and live transport suites with `-ViewerTests true` and builds a separate
+`-ProductionOnly -ViewerTests false` viewer before `ContainedInstallation` packaging.
+
+In Production Release (`!ENABLE_TESTS`), all test, crash-probe, selftest, ETW-burst, and JSONL
+`--perf` / `--perf=PATH` switches (plus the `PerfJsonl` sink and its environment variables) are
+excluded from compilation and omitted from `--help`. Passing any gated switch or prefix
+(`--crash-probe`, `--crash-probe-worker`, `--crash-probe-watcher-allocation`,
+`--crash-probe-layout-allocation`, `--crash-probe-dxui`, `--failure-report-self-test`,
+`--chrome-selftest`, `--monitor-scrollback-selftest`, `--monitor-etw-burst-mode*`,
+`--monitor-etw-burst-count*`, `--monitor-etw-burst-size*`, `--perf`, `--perf=*`) exits with code
+`2` before mutex, settings, crash store, or window creation. `package.ps1` verifies
+`--runtime-contract`, `--help` omission, and all 13 exit-`2` refusals against an isolated
+`LOCALAPPDATA` directory from a clean extraction.
+
+### Documented Production Release exceptions
+
+- `--runtime-contract`: minimal distribution smoke that verifies adjacent `SettingsStore.schema.json`,
+  `Themes/`, and the four `Lang/RedSalamanderMonitor-*.dll` satellites (`IDS_APP_TITLE`) before
+  initializing settings, mutex, ETW, crash store, or windows. Zero steady-state CPU and memory
+  impact on ordinary launches.

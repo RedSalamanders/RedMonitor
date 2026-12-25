@@ -178,7 +178,7 @@ compiler-free adapter. Semantic Clang-Tidy uses the separate explicit native rou
 
 ### Test build and regression
 
-The hosted `ReleaseTest` adapter verifies the exact 19 Regression scenarios on each native architecture. `LiveEtw`
+The hosted `ReleaseTest` adapter verifies the exact 20 Regression scenarios on each native architecture. `LiveEtw`
 and `ContainedInstallation` remain product-owned acceptance scopes with separate receipts. Release test builds
 explicitly enable viewer hooks. ProductionOnly builds the viewer and satellites with ViewerTests false, excluding
 console test targets. BuildNumber freezes the third PE version field and is recorded and checked before the build
