@@ -2,12 +2,12 @@
 param([ValidateSet('x64','ARM64')][string] $Platform = 'x64')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSScriptRoot 'Build/DxUiRestore.psm1') -Scope Local -ErrorAction Stop
 $pinPath = Join-Path $PSScriptRoot 'Dependencies/DxUi.lock.json'
 $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
 if ($pin.repository -cne 'https://github.com/RedSalamanders/DxUi' -or
     $pin.commit -cnotmatch '^[0-9a-f]{40}$' -or $pin.apiRevision -ne 6 -or
     @($pin.targets).Count -ne 1 -or $pin.targets[0] -cne 'DxUi') { throw 'Invalid exact DxUi API-6 lock.' }
+Import-Module (Join-Path $PSScriptRoot 'Build/DxUiRestore.psm1') -Scope Local -ErrorAction Stop
 $dependencyRoot = Join-Path $PSScriptRoot '.build/dependencies/DxUi'
 $source = Join-Path $dependencyRoot "source/$($pin.commit)"
 Initialize-DxUiSourceCheckout -RepoRoot $PSScriptRoot -Destination $source -Repository "$($pin.repository).git" -Commit $pin.commit
