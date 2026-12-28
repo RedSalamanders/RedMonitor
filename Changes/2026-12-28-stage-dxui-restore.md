@@ -1,0 +1,1 @@
+- Publish verified DxUi source and restore metadata atomically and allow a fresh attempt after a failed source checkout.

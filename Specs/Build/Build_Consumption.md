@@ -6,6 +6,10 @@ Debug/Release/ASan Debug, Unicode stdcpplatest and /Wall /permissive- /sdl.
 The build gate requires zero warnings and errors with /WX disabled. The shared warning exclusions cover
 optimizer notices C4514, C4710 and C4711, ABI padding C4820 and the optional Spectre notice C5045.
 Pinned vcpkg and DxUi restores, outputs and exact source/profile receipts remain local under .build.
+The DxUi restore uses a Windows global mutex for the canonical source directory. A fresh clone is
+verified in sibling staging before atomic publication. Failed attempts discard their own stage.
+The restore publishes its output fingerprint, platform props and identity with atomic moves
+and bounded retries for Windows sharing violations.
 No RedSalamander Common.dll or sibling build is required.
 The pinned CI engine provides Visual Studio discovery, default-MSVC selection and
 vcpkg overlay generation. The repository's existing tool entry points retain the
