@@ -133,8 +133,10 @@ Require ($validate -ge 0 -and $pinnedInstaller -gt $validate -and -not $restore.
 # Exercise the real lock guard, stopping at an offline stand-in for the producer validator.
 $consumer=Join-Path $run 'consumer'
 [void][IO.Directory]::CreateDirectory((Join-Path $consumer 'Dependencies'))
+[void][IO.Directory]::CreateDirectory((Join-Path $consumer 'Build'))
 $copy=Join-Path $consumer 'restore-dxui.ps1'
 Copy-Item -LiteralPath (Join-Path $root 'restore-dxui.ps1') -Destination $copy
+Copy-Item -LiteralPath (Join-Path $root 'Build/DxUiRestore.psm1') -Destination (Join-Path $consumer 'Build/DxUiRestore.psm1')
 $lock=Get-Content -LiteralPath (Join-Path $root 'Dependencies/DxUi.lock.json') -Raw | ConvertFrom-Json
 Require ($lock.apiRevision -eq 6) 'The application requires a DxUi API 6 lock.'
 $toolPath=Join-Path $consumer ".build/dependencies/DxUi/source/$($lock.commit)/Tools"

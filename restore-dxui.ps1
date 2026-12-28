@@ -7,15 +7,10 @@ $pin = Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
 if ($pin.repository -cne 'https://github.com/RedSalamanders/DxUi' -or
     $pin.commit -cnotmatch '^[0-9a-f]{40}$' -or $pin.apiRevision -ne 6 -or
     @($pin.targets).Count -ne 1 -or $pin.targets[0] -cne 'DxUi') { throw 'Invalid exact DxUi API-6 lock.' }
+Import-Module (Join-Path $PSScriptRoot 'Build/DxUiRestore.psm1') -Scope Local -ErrorAction Stop
 $dependencyRoot = Join-Path $PSScriptRoot '.build/dependencies/DxUi'
 $source = Join-Path $dependencyRoot "source/$($pin.commit)"
-if (-not (Test-Path -LiteralPath $source)) {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $source) | Out-Null
-    & git clone -c core.longpaths=true --filter=blob:none --no-checkout "$($pin.repository).git" $source
-    if ($LASTEXITCODE -ne 0) { throw "DxUi clone failed; inspect the incomplete restore at '$source'." }
-    & git -C $source checkout --detach $pin.commit
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot check out the locked DxUi commit.' }
-}
+Initialize-DxUiSourceCheckout -RepoRoot $PSScriptRoot -Destination $source -Repository "$($pin.repository).git" -Commit $pin.commit
 & (Join-Path $source 'Tools/validate_consumer.ps1') -DxUiRoot $source -LockFile $pinPath
 if ($LASTEXITCODE -ne 0) { throw 'DxUi source pin validation failed.' }
 Import-Module (Join-Path $PSScriptRoot 'Build/Toolchain.psm1') -Scope Local -ErrorAction Stop
@@ -34,7 +29,7 @@ if(Test-Path -LiteralPath $directoryIdentity){
     if([IO.File]::ReadAllText($directoryIdentity).Trim() -cne $identity.Fingerprint){throw 'Short DxUi output fingerprint collision; existing outputs were preserved.'}
 }else{
     New-Item -ItemType Directory -Force -Path $output|Out-Null
-    [IO.File]::WriteAllText($directoryIdentity,$identity.Fingerprint)
+    Write-DxUiRestoreText -RepoRoot $PSScriptRoot -Path $directoryIdentity -Text $identity.Fingerprint -CreateOnly
 }
 # The API 6 installer owns the full vcpkg checkout under this identity.
 & (Join-Path $source 'vcpkg-install.ps1') -Platform $Platform -OutputRoot $output
@@ -51,10 +46,8 @@ foreach ($entry in $properties.GetEnumerator()) {
 }
 $xml += '</PropertyGroup></Project>'
 $propsPath=Join-Path $dependencyRoot "DxUi.resolved.$Platform.props"
-if (-not (Test-Path -LiteralPath $propsPath) -or [IO.File]::ReadAllText($propsPath) -cne $xml) { [IO.File]::WriteAllText($propsPath,$xml) }
+Write-DxUiRestoreText -RepoRoot $PSScriptRoot -Path $propsPath -Text $xml
 $identityPath=Join-Path $dependencyRoot "DxUi.identity.$Platform.json"
 $identityJson=$identity | ConvertTo-Json -Depth 7
-if (-not (Test-Path -LiteralPath $identityPath) -or [IO.File]::ReadAllText($identityPath).TrimEnd() -cne $identityJson) {
-    [IO.File]::WriteAllText($identityPath,$identityJson)
-}
+Write-DxUiRestoreText -RepoRoot $PSScriptRoot -Path $identityPath -Text $identityJson
 Write-Host "DxUi $($pin.commit), API $($pin.apiRevision), $Platform restored."

@@ -174,4 +174,38 @@ Require (@($messages|Where-Object{$_ -like "& *''*"}).Count -eq 1) 'Launch fallb
 Require (@($result|Where-Object{[string]$_.MessageData.ForegroundColor -ne 'Green'}).Count -eq 0) 'Successful summary was not green.'
 Refuses {Write-NativeBuildResult -Project RedMonitor -Platform x64 -Configuration Release -LogPath $badLog -Artifacts @($binary)} 'Zero-warning'
 Refuses {Write-NativeBuildResult -Project RedMonitor -Platform x64 -Configuration Release -LogPath $log -Artifacts @((Join-Path $run 'absent.exe'))} 'missing'
+$repo = $root
+$scratch = $run
+$origin = $fixture
+Git @('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','restore fixture') | Out-Null
+$head = (Git @('rev-parse','HEAD')).Trim()
+
+Import-Module (Join-Path $repo 'Build/DxUiRestore.psm1') -Scope Local -ErrorAction Stop
+$checkoutParent = Join-Path $scratch '.build/dependencies/DxUi/source'
+$destination = Join-Path $checkoutParent 'pinned'
+$neighbor = Join-Path $checkoutParent 'foreign'
+[void][IO.Directory]::CreateDirectory($neighbor)
+$failed = $false
+try {
+    Initialize-DxUiSourceCheckout -RepoRoot $scratch -Destination $destination -Repository $origin -Commit ('0' * 40)
+} catch { $failed = $_.Exception.Message -like '*locked DxUi commit*' }
+Require $failed 'A missing DxUi pin did not fail before publication.'
+$remaining = @(Get-ChildItem -LiteralPath $checkoutParent -Force)
+Require ($remaining.Count -eq 1 -and $remaining[0].FullName -ceq $neighbor) 'Failed restore left a stage or modified another checkout.'
+Initialize-DxUiSourceCheckout -RepoRoot $scratch -Destination $destination -Repository $origin -Commit $head
+Require ((& git.exe -C $destination rev-parse HEAD) -ceq $head) 'The source checkout did not publish the exact commit.'
+Require (-not (& git.exe -C $destination status --porcelain)) 'The published source checkout is not clean.'
+$receipt = Join-Path (Split-Path -Parent $checkoutParent) 'DxUi.identity.x64.json'
+Write-DxUiRestoreText -RepoRoot $scratch -Path $receipt -Text '{"epoch":1}'
+$reader = [IO.File]::Open($receipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $blocked = $false
+    try { Write-DxUiRestoreText -RepoRoot $scratch -Path $receipt -Text '{"epoch":2}' } catch [IO.IOException] { $blocked = $true }
+    Require $blocked 'A prolonged sharing violation must fail publication.'
+    Require ([IO.File]::ReadAllText($receipt) -ceq '{"epoch":1}') 'Failed publication altered the old identity.'
+} finally { $reader.Dispose() }
+Write-DxUiRestoreText -RepoRoot $scratch -Path $receipt -Text '{"epoch":2}'
+Require ([IO.File]::ReadAllText($receipt) -ceq '{"epoch":2}') 'Retry did not publish the new identity.'
+Write-Host 'PASS staged DxUi checkout recovery and atomic metadata publication'
+
 Write-Host "PASS $checks source-identity and build-console controls: $run"

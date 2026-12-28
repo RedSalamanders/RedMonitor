@@ -37,7 +37,7 @@ Across `ColorTextView`, `RedMonitor`, `Document`, and `EtwListener`, mutually ex
 3. **Pattern C — RAII & lock-scope invariants**:
    - Retain [LocalFileTransaction.h](../../../support/LocalFileTransaction.h) (`Active` -> `Committed` / `Aborted`) and lock-free atomic registration in [Client.h](../../../include/RedMonitor/Client.h) (`0 = Unregistered`, `1 = Registering`, `2 = Registered`) unchanged as positive exemplars; tighten `Document::AddColorRange` so text-length clamping executes inside the exclusive lock.
 4. **Pattern D — Discriminated PowerShell state records**:
-   - Keep [Test-Changes.ps1](../../../Test-Changes.ps1) and `Build/` helpers aligned with the organization's closed verdict records, atomic `.tmp` writes, and bounded lock retry rules.
+   - [Test-Changes.ps1](../../../Test-Changes.ps1) uses the pinned engine for scoped verdicts and evidence. [Shared I62 S4](https://github.com/RedSalamanders/.github/pull/152) owns cross-session profile locking. RedMonitor owns staging and atomic publication for its DxUi source and restore metadata.
 
 ### Hard invariants (zero breaking changes)
 
